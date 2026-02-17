@@ -82,8 +82,18 @@ This creates a `.veilguard/` directory with:
 **2. Obfuscate your code:**
 
 ```bash
-veilguard obfuscate src/ --output dist --recursive
+veilguard obfuscate src/ \
+  --output dist \
+  --recursive \
+  --entry main.py \
+  --bundle-runtime
 ```
+
+This will:
+- Obfuscate all `.py` files
+- Inject the runtime initialization into `main.py`
+- Bundle the native `_veilguard.pyd` (or `.so`) runtime
+- Generate the `_vg_loader.py` import hook
 
 **3. Run the obfuscated code:**
 

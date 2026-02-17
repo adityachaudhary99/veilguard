@@ -2,8 +2,19 @@ pub mod bytecode;
 pub mod strings;
 pub mod renamer;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::collections::HashMap;
 use veilguard_core::{ProjectSeed, VeilGuardConfig};
+
+/// Result of an obfuscation run — returned to the CLI for post-processing.
+pub struct ObfuscateResult {
+    /// Files that were processed
+    pub processed_files: Vec<String>,
+    /// The Ed25519 public key hex (for embedding in runtime init)
+    pub pubkey_hex: String,
+    /// The seed hash hex (for runtime bytecode decryption)
+    pub seed_hash_hex: String,
+}
 
 /// Obfuscate a single Python file using the configured transforms.
 pub fn obfuscate_file(
@@ -15,22 +26,18 @@ pub fn obfuscate_file(
     let source = std::fs::read_to_string(source_path)?;
     let mut result = source.clone();
 
-    // Step 1: Rename identifiers
     if config.obfuscation.rename_identifiers {
         result = renamer::rename_identifiers(&result, seed);
     }
 
-    // Step 2: Encrypt string constants
     if config.obfuscation.encrypt_strings {
         result = strings::encrypt_strings(&result, seed);
     }
 
-    // Step 3: Add wrap-mode instrumentation
     if config.obfuscation.wrap_mode {
         result = add_wrap_mode_header(&result);
     }
 
-    // Write output
     if let Some(parent) = output_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -40,33 +47,251 @@ pub fn obfuscate_file(
 }
 
 /// Obfuscate all .py files in a directory (recursively).
+/// Uses the global two-pass renamer for cross-file consistency.
+/// Returns an ObfuscateResult with metadata needed for runtime bundling.
 pub fn obfuscate_dir(
     source_dir: &Path,
     output_dir: &Path,
     seed: &ProjectSeed,
     config: &VeilGuardConfig,
     recursive: bool,
-) -> anyhow::Result<Vec<String>> {
-    let mut processed = Vec::new();
+    entry_point: Option<&str>,
+) -> anyhow::Result<ObfuscateResult> {
+    let files = collect_py_files(source_dir, recursive)?;
 
-    for entry in std::fs::read_dir(source_dir)? {
+    if files.is_empty() {
+        return Ok(ObfuscateResult {
+            processed_files: vec![],
+            pubkey_hex: String::new(),
+            seed_hash_hex: String::new(),
+        });
+    }
+
+    // Read all sources
+    let mut file_sources: Vec<(PathBuf, String)> = Vec::new();
+    for file_path in &files {
+        let source = std::fs::read_to_string(file_path)?;
+        file_sources.push((file_path.clone(), source));
+    }
+
+    // Derive runtime keys from seed
+    let pubkey_hex = derive_pubkey_hex(seed);
+    let seed_hash_hex = hex::encode(seed.derive_key("runtime_auth"));
+
+    // Pass 1: Build global rename map across ALL files
+    let global_rename_map = if config.obfuscation.rename_identifiers {
+        let sources_ref: Vec<(&str, &str)> = file_sources
+            .iter()
+            .map(|(p, s)| {
+                let filename = p.file_name().unwrap().to_str().unwrap();
+                (filename, s.as_str())
+            })
+            .collect();
+        renamer::build_global_rename_map(&sources_ref, seed)
+    } else {
+        HashMap::new()
+    };
+
+    // Determine which file is the entry point
+    let entry_filename = entry_point.unwrap_or("main.py");
+
+    // Pass 2: Apply transforms to each file
+    let mut processed = Vec::new();
+    for (file_path, source) in &file_sources {
+        let mut result = source.clone();
+
+        if config.obfuscation.rename_identifiers {
+            result = renamer::apply_rename_map(&result, &global_rename_map);
+        }
+
+        if config.obfuscation.encrypt_strings {
+            result = strings::encrypt_strings(&result, seed);
+        }
+
+        if config.obfuscation.wrap_mode {
+            result = add_wrap_mode_header(&result);
+        }
+
+        // Inject runtime init into the entry point file
+        let rel_path = file_path.strip_prefix(source_dir).unwrap_or(file_path);
+        let rel_str = rel_path.to_str().unwrap_or("");
+        let filename = file_path.file_name().unwrap().to_str().unwrap_or("");
+
+        if filename == entry_filename || rel_str == entry_filename {
+            result = inject_runtime_init(&result, &pubkey_hex, &seed_hash_hex);
+        }
+
+        let out_path = output_dir.join(rel_path);
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&out_path, result)?;
+        processed.push(file_path.display().to_string());
+    }
+
+    // Write the VeilGuard import hook loader
+    write_import_hook(output_dir)?;
+
+    Ok(ObfuscateResult {
+        processed_files: processed,
+        pubkey_hex,
+        seed_hash_hex,
+    })
+}
+
+/// Derive the Ed25519 public key hex from the seed (same derivation as keygen).
+fn derive_pubkey_hex(seed: &ProjectSeed) -> String {
+    use ed25519_dalek::SigningKey;
+    let key_bytes = seed.derive_key("ed25519_signing");
+    let signing_key = SigningKey::from_bytes(&key_bytes);
+    let verifying_key = signing_key.verifying_key();
+    hex::encode(verifying_key.to_bytes())
+}
+
+/// Inject the runtime initialization code at the top of the entry point.
+fn inject_runtime_init(source: &str, pubkey_hex: &str, seed_hash_hex: &str) -> String {
+    let init_block = format!(
+        r#"# VeilGuard runtime initialization
+import os as _vg_os, sys as _vg_sys
+_vg_sys.path.insert(0, _vg_os.path.dirname(_vg_os.path.abspath(__file__)))
+try:
+    import _veilguard
+    _vg_lic = _vg_os.path.join(_vg_os.path.dirname(_vg_os.path.abspath(__file__)), "veilguard.lic")
+    _veilguard.init(
+        pubkey="{pubkey_hex}",
+        seed_hash="{seed_hash_hex}",
+        license_path=_vg_lic if _vg_os.path.exists(_vg_lic) else None,
+        check_debug=True
+    )
+    import _vg_loader
+except Exception:
+    pass  # Runtime not bundled or init failed - basic obfuscation mode
+"#
+    );
+    format!("{init_block}\n{source}")
+}
+
+/// Write the Python import hook for encrypted .vgc bytecode files.
+fn write_import_hook(output_dir: &Path) -> anyhow::Result<()> {
+    let hook_code = r#""""VeilGuard encrypted bytecode import hook.
+
+Intercepts Python imports to transparently load .vgc (VeilGuard encrypted
+bytecode) files. When a module has a .vgc file, this hook:
+  1. Reads the encrypted bytecode
+  2. Calls _veilguard.decrypt_bytecode() to decrypt in memory
+  3. Loads the decrypted code object using marshal + exec
+
+Encrypted modules are never written to disk in plaintext.
+"""
+
+import importlib
+import importlib.abc
+import importlib.machinery
+import marshal
+import os
+import sys
+import types
+
+
+class VeilGuardFinder(importlib.abc.MetaPathFinder):
+    """Finds .vgc (VeilGuard encrypted bytecode) files on sys.path."""
+
+    def find_module(self, fullname, path=None):
+        """Legacy finder interface - returns loader if .vgc exists."""
+        parts = fullname.split(".")
+        tail = parts[-1]
+
+        search_paths = path if path else sys.path
+
+        for base in search_paths:
+            # Check for package: <base>/<tail>/__init__.vgc
+            pkg_init = os.path.join(base, tail, "__init__.vgc")
+            if os.path.isfile(pkg_init):
+                return VeilGuardLoader(pkg_init, is_package=True)
+
+            # Check for module: <base>/<tail>.vgc
+            mod_path = os.path.join(base, tail + ".vgc")
+            if os.path.isfile(mod_path):
+                return VeilGuardLoader(mod_path, is_package=False)
+
+        return None
+
+
+class VeilGuardLoader(importlib.abc.Loader):
+    """Loads and decrypts .vgc files using the native runtime."""
+
+    def __init__(self, path, is_package=False):
+        self.path = path
+        self.is_package = is_package
+
+    def load_module(self, fullname):
+        """Load an encrypted bytecode module."""
+        if fullname in sys.modules:
+            return sys.modules[fullname]
+
+        # Read encrypted data
+        with open(self.path, "rb") as f:
+            encrypted_data = f.read()
+
+        # Skip VeilGuard header (16 bytes: 4 magic + 4 python_magic + 4 flags + 4 size)
+        VG_HEADER_SIZE = 16
+        if len(encrypted_data) <= VG_HEADER_SIZE:
+            raise ImportError(f"Invalid .vgc file: {self.path}")
+
+        payload = encrypted_data[VG_HEADER_SIZE:]
+
+        # Decrypt using native runtime
+        import _veilguard
+        decrypted = _veilguard.decrypt_bytecode(bytes(payload), "bytecode_aes")
+
+        # Unmarshal the code object
+        code = marshal.loads(decrypted)
+
+        # Create the module
+        mod = types.ModuleType(fullname)
+        mod.__file__ = self.path
+        mod.__loader__ = self
+
+        if self.is_package:
+            mod.__path__ = [os.path.dirname(self.path)]
+            mod.__package__ = fullname
+        else:
+            mod.__package__ = fullname.rpartition(".")[0]
+
+        sys.modules[fullname] = mod
+
+        # Execute the module code
+        exec(code, mod.__dict__)
+
+        return mod
+
+
+# Install the hook when this module is imported
+sys.meta_path.insert(0, VeilGuardFinder())
+"#;
+
+    let hook_path = output_dir.join("_vg_loader.py");
+    std::fs::write(&hook_path, hook_code)?;
+    Ok(())
+}
+
+/// Recursively collect all .py files in a directory.
+fn collect_py_files(dir: &Path, recursive: bool) -> anyhow::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+
+    for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
 
         if path.is_dir() && recursive {
-            let rel = path.file_name().unwrap();
-            let sub_output = output_dir.join(rel);
-            let mut sub = obfuscate_dir(&path, &sub_output, seed, config, recursive)?;
-            processed.append(&mut sub);
+            let mut sub = collect_py_files(&path, recursive)?;
+            files.append(&mut sub);
         } else if path.extension().is_some_and(|e| e == "py") {
-            let filename = path.file_name().unwrap();
-            let out = output_dir.join(filename);
-            obfuscate_file(&path, &out, seed, config)?;
-            processed.push(path.display().to_string());
+            files.push(path);
         }
     }
 
-    Ok(processed)
+    Ok(files)
 }
 
 fn add_wrap_mode_header(source: &str) -> String {

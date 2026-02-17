@@ -1,0 +1,26 @@
+[package]
+name = "veilguard-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Native Python runtime — bytecode decryption, license validation, anti-debug"
+
+[lib]
+name = "_veilguard"
+crate-type = ["cdylib"]
+
+[dependencies]
+veilguard-core = { path = "../veilguard-core" }
+veilguard-keygen = { path = "../veilguard-keygen" }
+pyo3.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hex.workspace = true
+aes.workspace = true
+ctr.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+ed25519-dalek.workspace = true
+chrono.workspace = true

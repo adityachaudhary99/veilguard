@@ -16,6 +16,7 @@ use veilguard_core::ProjectSeed;
 
 /// Encrypt all string literals in Python source code.
 /// Returns the transformed source with encrypted strings.
+/// Skips f-strings (contain runtime expressions), b-strings, and r-strings.
 pub fn encrypt_strings(source: &str, seed: &ProjectSeed) -> String {
     let string_key = seed.derive_key("string_xor");
     let mut result = String::new();
@@ -39,13 +40,26 @@ pub fn encrypt_strings(source: &str, seed: &ProjectSeed) -> String {
                 }
             }
             '\'' | '"' => {
-                let encrypted = extract_and_encrypt_string(
-                    &mut chars,
-                    &string_key,
-                    string_index,
-                );
-                result.push_str(&encrypted);
-                string_index += 1;
+                // Check if this is a prefixed string (f"...", b"...", r"...", etc.)
+                let is_prefixed = result.ends_with('f')
+                    || result.ends_with('F')
+                    || result.ends_with('b')
+                    || result.ends_with('B')
+                    || result.ends_with('r')
+                    || result.ends_with('R');
+
+                if is_prefixed {
+                    // Pass through prefixed strings without encrypting
+                    pass_through_string(&mut chars, &mut result);
+                } else {
+                    let encrypted = extract_and_encrypt_string(
+                        &mut chars,
+                        &string_key,
+                        string_index,
+                    );
+                    result.push_str(&encrypted);
+                    string_index += 1;
+                }
             }
             _ => {
                 result.push(ch);
@@ -55,6 +69,62 @@ pub fn encrypt_strings(source: &str, seed: &ProjectSeed) -> String {
     }
 
     result
+}
+
+/// Pass through a string literal (f-string, b-string, r-string) without encrypting.
+/// Copies the quotes and content verbatim into the result.
+fn pass_through_string(
+    chars: &mut std::iter::Peekable<std::str::Chars>,
+    result: &mut String,
+) {
+    let quote_char = chars.next().unwrap();
+    result.push(quote_char);
+
+    // Check for triple-quote
+    let is_triple = chars.peek() == Some(&quote_char) && {
+        let mut test = chars.clone();
+        test.next();
+        test.peek() == Some(&quote_char)
+    };
+
+    if is_triple {
+        result.push(chars.next().unwrap()); // 2nd quote
+        result.push(chars.next().unwrap()); // 3rd quote
+        let mut consecutive_quotes = 0;
+        loop {
+            match chars.next() {
+                Some(c) if c == quote_char => {
+                    consecutive_quotes += 1;
+                    result.push(c);
+                    if consecutive_quotes == 3 {
+                        break;
+                    }
+                }
+                Some(c) => {
+                    consecutive_quotes = 0;
+                    result.push(c);
+                }
+                None => break,
+            }
+        }
+    } else {
+        loop {
+            match chars.next() {
+                Some('\\') => {
+                    result.push('\\');
+                    if let Some(c) = chars.next() {
+                        result.push(c);
+                    }
+                }
+                Some(c) if c == quote_char => {
+                    result.push(c);
+                    break;
+                }
+                Some(c) => result.push(c),
+                None => break,
+            }
+        }
+    }
 }
 
 /// Extract a string literal from the source and return its encrypted replacement.

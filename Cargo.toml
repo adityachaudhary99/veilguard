@@ -5,6 +5,7 @@ members = [
     "crates/veilguard-core",
     "crates/veilguard-python",
     "crates/veilguard-keygen",
+    "crates/veilguard-runtime",
 ]
 
 [workspace.package]
@@ -32,3 +33,4 @@ chrono = { version = "0.4", features = ["serde"] }
 dirs = "6"
 colored = "3"
 indicatif = "0.17"
+pyo3 = { version = "0.23", features = ["extension-module"] }

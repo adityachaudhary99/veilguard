@@ -54,6 +54,14 @@ enum Commands {
         /// Enable wrap mode (JIT decrypt/re-encrypt)
         #[arg(long, default_value_t = true)]
         wrap_mode: bool,
+
+        /// Entry point file (receives runtime init injection)
+        #[arg(short, long)]
+        entry: Option<String>,
+
+        /// Bundle native runtime (_veilguard.pyd/.so) with output
+        #[arg(long)]
+        bundle_runtime: bool,
     },
 
     /// Generate a runtime license key for obfuscated scripts
@@ -98,6 +106,8 @@ fn main() {
             encrypt_strings,
             rename,
             wrap_mode,
+            entry,
+            bundle_runtime,
         } => commands::obfuscate::run(
             &input,
             &output,
@@ -105,6 +115,8 @@ fn main() {
             encrypt_strings,
             rename,
             wrap_mode,
+            entry,
+            bundle_runtime,
         ),
         Commands::Keygen {
             expire,

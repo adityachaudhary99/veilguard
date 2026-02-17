@@ -1,0 +1,23 @@
+{
+  "project_name": "demo",
+  "language": "python",
+  "output_dir": "dist",
+  "obfuscation": {
+    "encrypt_bytecode": true,
+    "encrypt_strings": true,
+    "rename_identifiers": true,
+    "flatten_control_flow": false,
+    "opaque_predicates": false,
+    "dead_code_injection": false,
+    "wrap_mode": true,
+    "virtualize": false
+  },
+  "license": {
+    "expiry": null,
+    "bind_mac": false,
+    "bind_hdd": false,
+    "bind_ip": false,
+    "periodic_check_secs": 0,
+    "outer_key": false
+  }
+}

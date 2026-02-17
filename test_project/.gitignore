@@ -1,0 +1,3 @@
+
+# VeilGuard secret seed — NEVER commit this
+.veilguard/seed.json

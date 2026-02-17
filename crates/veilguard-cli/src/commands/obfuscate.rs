@@ -11,6 +11,8 @@ pub fn run(
     encrypt_strings: bool,
     rename: bool,
     wrap_mode: bool,
+    entry_point: Option<String>,
+    bundle_runtime: bool,
 ) -> anyhow::Result<()> {
     let project_dir = std::env::current_dir()?;
 
@@ -43,12 +45,16 @@ pub fn run(
         output.display().to_string().bold()
     );
     println!(
-        "  {} strings={} rename={} wrap={}",
+        "  {} strings={} rename={} wrap={} runtime={}",
         "options:".dimmed(),
         flag(encrypt_strings),
         flag(rename),
         flag(wrap_mode),
+        flag(bundle_runtime),
     );
+    if let Some(ref ep) = entry_point {
+        println!("  {} {}", "entry:".dimmed(), ep.cyan());
+    }
     println!();
 
     let spinner = ProgressBar::new_spinner();
@@ -60,24 +66,55 @@ pub fn run(
     spinner.set_message("Processing...");
     spinner.enable_steady_tick(std::time::Duration::from_millis(80));
 
-    let processed = if input.is_dir() {
-        veilguard_python::obfuscate_dir(input, output, &seed, &config, recursive)?
+    if input.is_dir() {
+        let result = veilguard_python::obfuscate_dir(
+            input,
+            output,
+            &seed,
+            &config,
+            recursive,
+            entry_point.as_deref(),
+        )?;
+
+        spinner.finish_and_clear();
+
+        // Bundle native runtime if requested
+        if bundle_runtime {
+            bundle_native_runtime(output)?;
+        }
+
+        println!(
+            "{} {} file(s) obfuscated successfully!",
+            "✓".green().bold(),
+            result.processed_files.len()
+        );
+        for f in &result.processed_files {
+            println!("  {} {}", "→".dimmed(), f);
+        }
+        if bundle_runtime {
+            println!(
+                "  {} {} (native runtime)",
+                "→".dimmed(),
+                "_veilguard.pyd/.so"
+            );
+            println!(
+                "  {} {} (import hook)",
+                "→".dimmed(),
+                "_vg_loader.py"
+            );
+        }
     } else {
-        let out_file = output.join(input.file_name().unwrap());
-        veilguard_python::obfuscate_file(input, &out_file, &seed, &config)?;
-        vec![input.display().to_string()]
+        veilguard_python::obfuscate_file(input, &output.join(input.file_name().unwrap()), &seed, &config)?;
+
+        spinner.finish_and_clear();
+
+        println!(
+            "{} 1 file obfuscated successfully!",
+            "✓".green().bold(),
+        );
+        println!("  {} {}", "→".dimmed(), input.display());
     };
 
-    spinner.finish_and_clear();
-
-    println!(
-        "{} {} file(s) obfuscated successfully!",
-        "✓".green().bold(),
-        processed.len()
-    );
-    for f in &processed {
-        println!("  {} {}", "→".dimmed(), f);
-    }
     println!();
     println!(
         "  Output: {}",
@@ -85,6 +122,81 @@ pub fn run(
     );
 
     Ok(())
+}
+
+/// Find and copy the native runtime library to the output directory.
+fn bundle_native_runtime(output_dir: &Path) -> anyhow::Result<()> {
+    // Search for the compiled runtime in common locations
+    let candidates = find_runtime_candidates();
+
+    let runtime_path = candidates
+        .iter()
+        .find(|p| p.exists())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Native runtime not found. Build it first with:\n  \
+                 cargo build --release -p veilguard-runtime\n  \
+                 Searched: {:?}",
+                candidates
+            )
+        })?;
+
+    // Determine target extension based on current OS
+    let target_name = if cfg!(target_os = "windows") {
+        "_veilguard.pyd"
+    } else {
+        "_veilguard.so"
+    };
+
+    let dest = output_dir.join(target_name);
+    std::fs::copy(runtime_path, &dest)?;
+
+    println!(
+        "  {} Bundled runtime: {} ({:.1} MB)",
+        "✓".green(),
+        target_name,
+        std::fs::metadata(&dest)?.len() as f64 / 1_048_576.0
+    );
+
+    Ok(())
+}
+
+/// Find the compiled runtime library in known build directories.
+fn find_runtime_candidates() -> Vec<std::path::PathBuf> {
+    let mut candidates = Vec::new();
+
+    // Walk up to find the workspace root (contains Cargo.toml with [workspace])
+    if let Ok(cwd) = std::env::current_dir() {
+        let mut dir = cwd.as_path();
+        loop {
+            let cargo_toml = dir.join("Cargo.toml");
+            if cargo_toml.exists() {
+                if let Ok(content) = std::fs::read_to_string(&cargo_toml) {
+                    if content.contains("[workspace]") {
+                        // Found workspace root
+                        let lib_name = if cfg!(target_os = "windows") {
+                            "_veilguard.dll"
+                        } else if cfg!(target_os = "macos") {
+                            "lib_veilguard.dylib"
+                        } else {
+                            "lib_veilguard.so"
+                        };
+                        // Prefer release, fall back to debug
+                        candidates.push(dir.join("target/release").join(lib_name));
+                        candidates.push(dir.join("target/debug").join(lib_name));
+                        break;
+                    }
+                }
+            }
+            if let Some(parent) = dir.parent() {
+                dir = parent;
+            } else {
+                break;
+            }
+        }
+    }
+
+    candidates
 }
 
 fn flag(v: bool) -> String {
