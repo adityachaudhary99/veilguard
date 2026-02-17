@@ -1,0 +1,20 @@
+[package]
+name = "veilguard-keygen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Runtime key generation — expiry, device binding, Ed25519 signatures"
+
+[dependencies]
+veilguard-core = { path = "../veilguard-core" }
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rand.workspace = true
+ed25519-dalek.workspace = true
+chrono.workspace = true
+hex.workspace = true
+base64.workspace = true
+hostname = "0.4"

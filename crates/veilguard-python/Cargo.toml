@@ -1,0 +1,16 @@
+[package]
+name = "veilguard-python"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Python frontend — bytecode encryption, AST renaming, string obfuscation"
+
+[dependencies]
+veilguard-core = { path = "../veilguard-core" }
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rand.workspace = true
+hex.workspace = true
