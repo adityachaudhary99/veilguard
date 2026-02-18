@@ -43,17 +43,17 @@ enum Commands {
         #[arg(short, long)]
         recursive: bool,
 
-        /// Enable string encryption
-        #[arg(long, default_value_t = true)]
-        encrypt_strings: bool,
+        /// Disable string encryption
+        #[arg(long = "no-strings")]
+        no_encrypt_strings: bool,
 
-        /// Enable identifier renaming
-        #[arg(long, default_value_t = true)]
-        rename: bool,
+        /// Disable identifier renaming
+        #[arg(long = "no-rename")]
+        no_rename: bool,
 
-        /// Enable wrap mode (JIT decrypt/re-encrypt)
-        #[arg(long, default_value_t = true)]
-        wrap_mode: bool,
+        /// Disable wrap mode (JIT decrypt) — output won't need native runtime
+        #[arg(long = "no-wrap")]
+        no_wrap: bool,
 
         /// Enable control flow flattening
         #[arg(long)]
@@ -63,9 +63,9 @@ enum Commands {
         #[arg(short, long)]
         entry: Option<String>,
 
-        /// Bundle native runtime (_veilguard.pyd/.so) with output
-        #[arg(long, default_value_t = true)]
-        bundle_runtime: bool,
+        /// Skip bundling native runtime (_veilguard.pyd/.so)
+        #[arg(long = "no-runtime")]
+        no_runtime: bool,
     },
 
     /// Generate a runtime license key for obfuscated scripts
@@ -126,22 +126,22 @@ fn main() {
             input,
             output,
             recursive,
-            encrypt_strings,
-            rename,
-            wrap_mode,
+            no_encrypt_strings,
+            no_rename,
+            no_wrap,
             flatten,
             entry,
-            bundle_runtime,
+            no_runtime,
         } => commands::obfuscate::run(
             &input,
             &output,
             recursive,
-            encrypt_strings,
-            rename,
-            wrap_mode,
+            !no_encrypt_strings,
+            !no_rename,
+            !no_wrap,
             flatten,
             entry,
-            bundle_runtime,
+            !no_runtime,
         ),
         Commands::Keygen {
             expire,

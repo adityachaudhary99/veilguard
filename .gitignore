@@ -7,28 +7,37 @@
 .vscode/
 *.swp
 *.swo
+*.iml
 
 # OS
 .DS_Store
 Thumbs.db
-claude.md
 
 # VeilGuard secrets — NEVER commit
-.veilguard/seed.json
+**/seed.json
+**/.veilguard/seed.json
 
 # Python
 __pycache__/
 *.pyc
 *.pyd
 *.so
+*.egg-info/
 .venv/
 venv/
 env/
+dist/
+build/
 
-# Test artifacts (keep source, ignore dist)
-test_project/fastapi_dist/
+# Test artifacts
 test_project/dist/
 test_project/__pycache__/
+test_scenarios/
+
+# Cython build artifacts
+*.c
+*.html
+*.pyx
 
 # Agent workspace
 .agent/

@@ -250,10 +250,14 @@ fn is_local_import(import: &ast::StmtImportFrom, local_modules: &HashSet<String>
             return true;
         }
     }
-    // Check if the module name matches a local file
+    // Check if any component of the module path matches a local file.
+    // e.g., `from services.user_service import X` → check "services", "user_service"
     if let Some(ref module) = import.module {
-        let top = module.as_str().split('.').next().unwrap_or(module.as_str());
-        return local_modules.contains(top);
+        for part in module.as_str().split('.') {
+            if local_modules.contains(part) {
+                return true;
+            }
+        }
     }
     false
 }
@@ -787,9 +791,17 @@ fn collect_expr_positions(
             }
         }
         ast::Expr::Attribute(attr) => {
-            // Only rename the object part, NOT the attribute name
-            // e.g., in `obj.method`, rename `obj` but not `method`
+            // Rename the object part (e.g., `obj` in `obj.method`)
             collect_expr_positions(&attr.value, rename_map, positions);
+            // Also rename the attribute name if it's in the rename map.
+            // This handles cross-file references like `module.func_name()`.
+            // Safe because class method names are never added to the rename map
+            // (skipped by the in_class flag in collect_definitions_inner).
+            if let Some(replacement) = rename_map.get(attr.attr.as_str()) {
+                let attr_end = attr.range.end().to_usize();
+                let attr_start = attr_end - attr.attr.as_str().len();
+                positions.push((attr_start, attr_end, replacement.clone()));
+            }
         }
         ast::Expr::Call(call) => {
             collect_expr_positions(&call.func, rename_map, positions);
@@ -1199,11 +1211,29 @@ mod tests {
     }
 
     #[test]
-    fn test_attribute_not_renamed() {
+    fn test_attribute_renamed_if_in_map() {
         let seed = ProjectSeed::generate();
+        // `method` is only used as an attribute — not defined as a variable/function,
+        // so it won't be in the rename map and won't be renamed
         let source = "obj = MyObj()\nval = obj.method()";
         let result = rename_identifiers(source, &seed);
-        // `method` is an attribute access, should NOT be renamed
         assert!(result.contains(".method()"));
+    }
+
+    #[test]
+    fn test_cross_file_attribute_renamed() {
+        let seed = ProjectSeed::generate();
+        // list_dags is a module-level function → in rename map
+        // When accessed as airflow.list_dags(), the attr should also be renamed
+        let file_a = "async def list_dags():\n    return []";
+        let file_b = "import airflow\nresult = airflow.list_dags()";
+
+        let sources = vec![("airflow.py", file_a), ("main.py", file_b)];
+        let rename_map = build_global_rename_map(&sources, &seed);
+        let result_b = apply_rename_map(file_b, &rename_map);
+
+        // The attribute access should be renamed to match the definition
+        let new_name = rename_map.get("list_dags").unwrap();
+        assert!(result_b.contains(&format!("airflow.{new_name}()")));
     }
 }
