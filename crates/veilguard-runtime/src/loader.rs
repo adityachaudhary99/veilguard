@@ -28,9 +28,14 @@ pub fn set_seed_hash(hex_str: &str) -> Result<(), String> {
         .map_err(|_| "Runtime already initialized".to_string())
 }
 
-/// Get the stored seed hash.
+/// Get the stored seed hash (internal).
 fn get_seed_hash() -> Result<&'static [u8; 32], String> {
     SEED_HASH.get().ok_or_else(|| "Runtime not initialized — call _veilguard.init() first".into())
+}
+
+/// Get the stored seed hash bytes (for use by antitamper).
+pub fn get_seed_hash_bytes() -> Result<&'static [u8; 32], String> {
+    get_seed_hash()
 }
 
 /// Derive a sub-key from the seed hash for a specific purpose.

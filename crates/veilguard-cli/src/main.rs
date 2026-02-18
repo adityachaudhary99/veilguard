@@ -94,6 +94,25 @@ enum Commands {
         show: bool,
     },
 
+    /// Generate a PyInstaller spec file for the obfuscated output
+    Freeze {
+        /// Path to the obfuscated output directory
+        #[arg(short, long, default_value = "dist")]
+        dist: PathBuf,
+
+        /// Entry point file (relative to dist dir)
+        #[arg(short, long, default_value = "app.py")]
+        entry: String,
+
+        /// Application name for the executable
+        #[arg(short, long)]
+        name: Option<String>,
+
+        /// Create a single-file executable (default: directory bundle)
+        #[arg(long)]
+        onefile: bool,
+    },
+
     /// Show current device fingerprint
     Device,
 }
@@ -130,6 +149,12 @@ fn main() {
             data,
             output,
         } => commands::keygen::run(expire, bind_device, data, &output),
+        Commands::Freeze {
+            dist,
+            entry,
+            name,
+            onefile,
+        } => commands::freeze::run(&dist, &entry, name.as_deref(), onefile),
         Commands::Config { show } => commands::config::run(show),
         Commands::Device => commands::device::run(),
     };

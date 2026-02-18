@@ -1,3 +1,4 @@
+pub mod bcc;
 pub mod bytecode;
 pub mod cff;
 pub mod integrity;
@@ -64,7 +65,7 @@ pub fn obfuscate_dir(
     recursive: bool,
     entry_point: Option<&str>,
 ) -> anyhow::Result<ObfuscateResult> {
-    let files = collect_py_files(source_dir, recursive)?;
+    let files = collect_py_files(source_dir, recursive, Some(output_dir))?;
 
     if files.is_empty() {
         return Ok(ObfuscateResult {
@@ -172,15 +173,18 @@ fn inject_runtime_init(source: &str, pubkey_hex: &str, seed_hash_hex: &str) -> S
     let init_block = format!(
         r#"# VeilGuard runtime initialization
 import os as _vg_os, sys as _vg_sys
-_vg_sys.path.insert(0, _vg_os.path.dirname(_vg_os.path.abspath(__file__)))
+_vg_base = _vg_os.path.dirname(_vg_os.path.abspath(__file__))
+_vg_sys.path.insert(0, _vg_base)
 try:
     import _veilguard
-    _vg_lic = _vg_os.path.join(_vg_os.path.dirname(_vg_os.path.abspath(__file__)), "veilguard.lic")
+    _vg_lic = _vg_os.path.join(_vg_base, "veilguard.lic")
     _veilguard.init(
         pubkey="{pubkey_hex}",
         seed_hash="{seed_hash_hex}",
         license_path=_vg_lic if _vg_os.path.exists(_vg_lic) else None,
-        check_debug=True
+        check_debug=True,
+        verify_files=True,
+        base_dir=_vg_base
     )
     import _vg_loader
 except Exception:
@@ -294,17 +298,34 @@ sys.meta_path.insert(0, VeilGuardFinder())
     Ok(())
 }
 
-/// Recursively collect all .py files in a directory.
-fn collect_py_files(dir: &Path, recursive: bool) -> anyhow::Result<Vec<PathBuf>> {
+/// Recursively collect all .py files in a directory, skipping the output dir.
+fn collect_py_files(dir: &Path, recursive: bool, skip_dir: Option<&Path>) -> anyhow::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
+
+    // Canonicalize the skip dir for reliable comparison
+    let skip_canonical = skip_dir.and_then(|d| std::fs::canonicalize(d).ok());
 
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
 
-        if path.is_dir() && recursive {
-            let mut sub = collect_py_files(&path, recursive)?;
-            files.append(&mut sub);
+        if path.is_dir() {
+            // Skip output directory and hidden directories (e.g. .veilguard, __pycache__)
+            let dir_name = path.file_name().unwrap_or_default().to_str().unwrap_or("");
+            if dir_name.starts_with('.') || dir_name == "__pycache__" {
+                continue;
+            }
+            if let Some(ref skip) = skip_canonical {
+                if let Ok(candidate) = std::fs::canonicalize(&path) {
+                    if candidate == *skip {
+                        continue;
+                    }
+                }
+            }
+            if recursive {
+                let mut sub = collect_py_files(&path, recursive, skip_dir)?;
+                files.append(&mut sub);
+            }
         } else if path.extension().is_some_and(|e| e == "py") {
             files.push(path);
         }

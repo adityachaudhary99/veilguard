@@ -12,6 +12,17 @@ use veilguard_core::ProjectSeed;
 
 type HmacSha256 = Hmac<Sha256>;
 
+/// Derive integrity HMAC key from the seed_hash.
+/// Must match the runtime's derivation: HMAC-SHA256(seed_hash, "integrity_hmac").
+fn derive_integrity_key(seed_hash: &[u8; 32]) -> [u8; 32] {
+    let mut mac = HmacSha256::new_from_slice(seed_hash).expect("HMAC accepts any key size");
+    mac.update(b"integrity_hmac");
+    let result = mac.finalize();
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&result.into_bytes());
+    key
+}
+
 /// Manifest structure written to _vg_manifest.json.
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct IntegrityManifest {
@@ -28,7 +39,9 @@ pub fn write_integrity_manifest(
     output_dir: &Path,
     seed: &ProjectSeed,
 ) -> anyhow::Result<()> {
-    let hmac_key = seed.derive_key("integrity_hmac");
+    // Derive integrity key from seed_hash (same chain the runtime uses)
+    let seed_hash = seed.derive_key("runtime_auth");
+    let hmac_key = derive_integrity_key(&seed_hash);
 
     // Collect all .py files in output dir recursively
     let mut file_hmacs = BTreeMap::new();
@@ -111,7 +124,9 @@ pub fn verify_manifest(
     let manifest: IntegrityManifest = serde_json::from_str(&manifest_data)
         .map_err(|e| anyhow::anyhow!("Invalid manifest format: {e}"))?;
 
-    let hmac_key = seed.derive_key("integrity_hmac");
+    // Derive integrity key from seed_hash (same chain the runtime uses)
+    let seed_hash = seed.derive_key("runtime_auth");
+    let hmac_key = derive_integrity_key(&seed_hash);
 
     // Verify manifest-level HMAC first
     let expected_manifest_hmac = compute_manifest_hmac(&manifest.files, &hmac_key);
