@@ -6,12 +6,13 @@
 use ed25519_dalek::{Verifier, VerifyingKey, Signature};
 use serde::Deserialize;
 use chrono::{NaiveDate, Utc};
+use veilguard_keygen::DeviceFingerprint;
 
 #[derive(Debug, Deserialize)]
 struct LicenseFile {
     version: u8,
     expires_at: Option<String>,
-    device: Option<serde_json::Value>,
+    device: Option<DeviceFingerprint>,
     custom_data: Option<String>,
     signature: String,
 }
@@ -21,7 +22,7 @@ struct LicenseFile {
 struct KeyPayload {
     version: u8,
     expires_at: Option<String>,
-    device: Option<serde_json::Value>,
+    device: Option<DeviceFingerprint>,
     custom_data: Option<String>,
 }
 
@@ -74,8 +75,13 @@ pub fn validate_license(license_path: &str, pubkey_hex: &str) -> Result<(), Stri
         }
     }
 
-    // Device check would go here (compare against current device fingerprint)
-    // For now, skipped — device binding is enforced at the keygen level
+    // Device binding enforcement — verify current machine matches license
+    if let Some(ref required_device) = license.device {
+        let current = DeviceFingerprint::collect();
+        if !current.matches(required_device) {
+            return Err("Device mismatch — license is bound to different hardware".to_string());
+        }
+    }
 
     Ok(())
 }

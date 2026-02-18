@@ -55,12 +55,16 @@ enum Commands {
         #[arg(long, default_value_t = true)]
         wrap_mode: bool,
 
+        /// Enable control flow flattening
+        #[arg(long)]
+        flatten: bool,
+
         /// Entry point file (receives runtime init injection)
         #[arg(short, long)]
         entry: Option<String>,
 
         /// Bundle native runtime (_veilguard.pyd/.so) with output
-        #[arg(long)]
+        #[arg(long, default_value_t = true)]
         bundle_runtime: bool,
     },
 
@@ -106,6 +110,7 @@ fn main() {
             encrypt_strings,
             rename,
             wrap_mode,
+            flatten,
             entry,
             bundle_runtime,
         } => commands::obfuscate::run(
@@ -115,6 +120,7 @@ fn main() {
             encrypt_strings,
             rename,
             wrap_mode,
+            flatten,
             entry,
             bundle_runtime,
         ),

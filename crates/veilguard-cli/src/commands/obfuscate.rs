@@ -11,6 +11,7 @@ pub fn run(
     encrypt_strings: bool,
     rename: bool,
     wrap_mode: bool,
+    flatten: bool,
     entry_point: Option<String>,
     bundle_runtime: bool,
 ) -> anyhow::Result<()> {
@@ -37,6 +38,7 @@ pub fn run(
     config.obfuscation.encrypt_strings = encrypt_strings;
     config.obfuscation.rename_identifiers = rename;
     config.obfuscation.wrap_mode = wrap_mode;
+    config.obfuscation.flatten_control_flow = flatten;
 
     println!(
         "{} Obfuscating {} → {}",
@@ -45,11 +47,12 @@ pub fn run(
         output.display().to_string().bold()
     );
     println!(
-        "  {} strings={} rename={} wrap={} runtime={}",
+        "  {} strings={} rename={} wrap={} flatten={} runtime={}",
         "options:".dimmed(),
         flag(encrypt_strings),
         flag(rename),
         flag(wrap_mode),
+        flag(flatten),
         flag(bundle_runtime),
     );
     if let Some(ref ep) = entry_point {
@@ -125,21 +128,63 @@ pub fn run(
 }
 
 /// Find and copy the native runtime library to the output directory.
+/// If not pre-built, attempts to build it automatically.
 fn bundle_native_runtime(output_dir: &Path) -> anyhow::Result<()> {
-    // Search for the compiled runtime in common locations
     let candidates = find_runtime_candidates();
+    let workspace_root = find_workspace_root();
 
-    let runtime_path = candidates
-        .iter()
-        .find(|p| p.exists())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "Native runtime not found. Build it first with:\n  \
-                 cargo build --release -p veilguard-runtime\n  \
-                 Searched: {:?}",
-                candidates
-            )
-        })?;
+    // Try to find a pre-built runtime
+    let runtime_path = match candidates.iter().find(|p| p.exists()) {
+        Some(p) => p.clone(),
+        None => {
+            // Not found — attempt to build it automatically
+            if let Some(ref root) = workspace_root {
+                println!(
+                    "  {} Native runtime not found, building...",
+                    "⟳".cyan()
+                );
+                let status = std::process::Command::new("cargo")
+                    .args(["build", "--release", "-p", "veilguard-runtime"])
+                    .current_dir(root)
+                    .status();
+
+                match status {
+                    Ok(s) if s.success() => {
+                        // Find the freshly built binary
+                        let fresh = candidates.iter().find(|p| p.exists());
+                        match fresh {
+                            Some(p) => p.clone(),
+                            None => anyhow::bail!(
+                                "Runtime build succeeded but binary not found.\n  \
+                                 Searched: {:?}",
+                                candidates
+                            ),
+                        }
+                    }
+                    Ok(_) => {
+                        anyhow::bail!(
+                            "Failed to build native runtime. Ensure Python is installed (required by pyo3).\n  \
+                             You can also run without wrap mode: --wrap-mode false --bundle-runtime false"
+                        );
+                    }
+                    Err(e) => {
+                        anyhow::bail!(
+                            "Failed to run cargo build: {}\n  \
+                             Build manually: cargo build --release -p veilguard-runtime\n  \
+                             Or run without wrap mode: --wrap-mode false --bundle-runtime false",
+                            e
+                        );
+                    }
+                }
+            } else {
+                anyhow::bail!(
+                    "Native runtime not found and workspace root not detected.\n  \
+                     Build manually: cargo build --release -p veilguard-runtime\n  \
+                     Or run without wrap mode: --wrap-mode false --bundle-runtime false"
+                );
+            }
+        }
+    };
 
     // Determine target extension based on current OS
     let target_name = if cfg!(target_os = "windows") {
@@ -149,7 +194,7 @@ fn bundle_native_runtime(output_dir: &Path) -> anyhow::Result<()> {
     };
 
     let dest = output_dir.join(target_name);
-    std::fs::copy(runtime_path, &dest)?;
+    std::fs::copy(&runtime_path, &dest)?;
 
     println!(
         "  {} Bundled runtime: {} ({:.1} MB)",
@@ -161,39 +206,38 @@ fn bundle_native_runtime(output_dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Walk up from cwd to find the Cargo workspace root.
+fn find_workspace_root() -> Option<std::path::PathBuf> {
+    let cwd = std::env::current_dir().ok()?;
+    let mut dir = cwd.as_path();
+    loop {
+        let cargo_toml = dir.join("Cargo.toml");
+        if cargo_toml.exists() {
+            if let Ok(content) = std::fs::read_to_string(&cargo_toml) {
+                if content.contains("[workspace]") {
+                    return Some(dir.to_path_buf());
+                }
+            }
+        }
+        dir = dir.parent()?;
+    }
+}
+
 /// Find the compiled runtime library in known build directories.
 fn find_runtime_candidates() -> Vec<std::path::PathBuf> {
     let mut candidates = Vec::new();
 
-    // Walk up to find the workspace root (contains Cargo.toml with [workspace])
-    if let Ok(cwd) = std::env::current_dir() {
-        let mut dir = cwd.as_path();
-        loop {
-            let cargo_toml = dir.join("Cargo.toml");
-            if cargo_toml.exists() {
-                if let Ok(content) = std::fs::read_to_string(&cargo_toml) {
-                    if content.contains("[workspace]") {
-                        // Found workspace root
-                        let lib_name = if cfg!(target_os = "windows") {
-                            "_veilguard.dll"
-                        } else if cfg!(target_os = "macos") {
-                            "lib_veilguard.dylib"
-                        } else {
-                            "lib_veilguard.so"
-                        };
-                        // Prefer release, fall back to debug
-                        candidates.push(dir.join("target/release").join(lib_name));
-                        candidates.push(dir.join("target/debug").join(lib_name));
-                        break;
-                    }
-                }
-            }
-            if let Some(parent) = dir.parent() {
-                dir = parent;
-            } else {
-                break;
-            }
-        }
+    if let Some(root) = find_workspace_root() {
+        let lib_name = if cfg!(target_os = "windows") {
+            "_veilguard.dll"
+        } else if cfg!(target_os = "macos") {
+            "lib_veilguard.dylib"
+        } else {
+            "lib_veilguard.so"
+        };
+        // Prefer release, fall back to debug
+        candidates.push(root.join("target/release").join(lib_name));
+        candidates.push(root.join("target/debug").join(lib_name));
     }
 
     candidates

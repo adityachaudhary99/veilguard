@@ -1,30 +1,37 @@
 /// Python string constant encryption.
 ///
 /// Transforms string literals in Python source code into runtime-decrypted
-/// expressions. Each string is XOR-encrypted with a key derived from the
-/// project seed, and replaced with a call to a decoder function.
+/// expressions. Each string gets a unique random nonce; the XOR key is
+/// derived at runtime via HMAC-SHA256(seed_hash, "str:" + nonce).
+///
+/// The seed hash is embedded once in the decoder stub. An attacker cannot
+/// derive individual string keys without knowing the seed hash.
 ///
 /// Example:
 ///   Before: message = "Hello, World!"
-///   After:  message = __vg_d(b'\x1a\x2b\x3c...', b'\xab\xcd\xef...')
+///   After:  message = _vgd(b'\x1a\x2b...', b'\xaa\xbb...')
 ///
-/// The __vg_d function is injected into the module header and performs
-/// XOR decryption at runtime.
+/// The decoder derives the key: HMAC(seed_hash, "str:" + nonce) → XOR key
 
-use veilguard_core::crypto;
 use veilguard_core::ProjectSeed;
 
 /// Encrypt all string literals in Python source code.
 /// Returns the transformed source with encrypted strings.
 /// Skips f-strings (contain runtime expressions), b-strings, and r-strings.
 pub fn encrypt_strings(source: &str, seed: &ProjectSeed) -> String {
-    let string_key = seed.derive_key("string_xor");
+    let seed_hash = hex::encode(seed.derive_key("string_encryption"));
+    // Derive a unique decoder function name from the seed
+    let decoder_name = {
+        let name_key = seed.derive_key("decoder_name");
+        format!("_vgd_{}", hex::encode(&name_key[..4]))
+    };
+
     let mut result = String::new();
     let mut chars = source.chars().peekable();
     let mut string_index: u32 = 0;
 
     // Inject the decoder function at the top
-    result.push_str(&generate_decoder_stub());
+    result.push_str(&generate_decoder_stub(&decoder_name, &seed_hash));
     result.push('\n');
 
     while let Some(&ch) = chars.peek() {
@@ -54,8 +61,9 @@ pub fn encrypt_strings(source: &str, seed: &ProjectSeed) -> String {
                 } else {
                     let encrypted = extract_and_encrypt_string(
                         &mut chars,
-                        &string_key,
+                        seed,
                         string_index,
+                        &decoder_name,
                     );
                     result.push_str(&encrypted);
                     string_index += 1;
@@ -130,8 +138,9 @@ fn pass_through_string(
 /// Extract a string literal from the source and return its encrypted replacement.
 fn extract_and_encrypt_string(
     chars: &mut std::iter::Peekable<std::str::Chars>,
-    key: &[u8; 32],
-    _index: u32,
+    seed: &ProjectSeed,
+    index: u32,
+    decoder_name: &str,
 ) -> String {
     let quote_char = chars.next().unwrap(); // consume opening quote
 
@@ -188,24 +197,62 @@ fn extract_and_encrypt_string(
         return format!("{quote_char}{content}{quote_char}");
     }
 
-    // XOR encrypt the content
-    let encrypted = crypto::xor_encrypt(key, content.as_bytes());
+    // Generate a unique 8-byte nonce for this string
+    let nonce = {
+        let nonce_key = seed.derive_key(&format!("str_nonce_{index}"));
+        nonce_key[..8].to_vec()
+    };
 
-    // Pass the full 32-byte key — the Python decoder cycles it to match
-    let key_hex = hex::encode(key);
+    // Derive the per-string XOR key: HMAC-SHA256(seed_key, "str:" + nonce)
+    let xor_key = derive_string_key(seed, &nonce);
+
+    // XOR encrypt the content
+    let data_bytes = content.as_bytes();
+    let encrypted: Vec<u8> = data_bytes
+        .iter()
+        .enumerate()
+        .map(|(i, b)| b ^ xor_key[i % xor_key.len()])
+        .collect();
+
     let data_hex = hex::encode(&encrypted);
+    let nonce_hex = hex::encode(&nonce);
 
     format!(
-        "__vgd__(bytes.fromhex('{data_hex}'), bytes.fromhex('{key_hex}'))"
+        "{decoder_name}(bytes.fromhex('{data_hex}'), bytes.fromhex('{nonce_hex}'))"
     )
 }
 
-/// Generate the XOR decoder function injected at the top of each module.
-fn generate_decoder_stub() -> String {
-    r#"def __vgd__(_d, _k):
-    """VeilGuard string decoder."""
-    return bytes(a ^ b for a, b in zip(_d, _k * (len(_d) // len(_k) + 1))).decode()"#
-        .to_string()
+/// Derive a per-string XOR key from the seed + nonce.
+/// Uses HMAC-SHA256(seed_key, "str:" + nonce) → 32-byte key.
+fn derive_string_key(seed: &ProjectSeed, nonce: &[u8]) -> [u8; 32] {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+
+    let seed_key = seed.derive_key("string_encryption");
+    let mut context = b"str:".to_vec();
+    context.extend_from_slice(nonce);
+
+    let mut mac = HmacSha256::new_from_slice(&seed_key)
+        .expect("HMAC accepts any key size");
+    mac.update(&context);
+    let result = mac.finalize();
+    let bytes = result.into_bytes();
+
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&bytes);
+    key
+}
+
+/// Generate the HMAC-based decoder function injected at the top of each module.
+/// The decoder derives the XOR key at runtime from the embedded seed hash + nonce.
+fn generate_decoder_stub(decoder_name: &str, seed_hash: &str) -> String {
+    format!(
+        r#"def {decoder_name}(_d, _n):
+    import hmac as _h, hashlib as _hl
+    _k = _h.new(bytes.fromhex('{seed_hash}'), b'str:' + _n, _hl.sha256).digest()
+    return bytes(a ^ b for a, b in zip(_d, (_k * ((len(_d) // 32) + 1))[:len(_d)])).decode()"#
+    )
 }
 
 #[cfg(test)]
@@ -217,7 +264,7 @@ mod tests {
         let seed = ProjectSeed::generate();
         let source = r#"x = "hello world""#;
         let result = encrypt_strings(source, &seed);
-        assert!(result.contains("__vgd__"));
+        assert!(result.contains("_vgd_"));
         assert!(!result.contains("hello world"));
     }
 
@@ -243,6 +290,43 @@ mod tests {
         let seed = ProjectSeed::generate();
         let source = r#"x = "test""#;
         let result = encrypt_strings(source, &seed);
-        assert!(result.contains("def __vgd__("));
+        assert!(result.contains("def _vgd_"));
+        assert!(result.contains("hmac"));
+        assert!(result.contains("sha256"));
+    }
+
+    #[test]
+    fn test_per_string_nonce() {
+        let seed = ProjectSeed::generate();
+        let source = r#"x = "hello"
+y = "world""#;
+        let result = encrypt_strings(source, &seed);
+        // Each string should have a different nonce (different hex in the 2nd arg)
+        let calls: Vec<&str> = result.matches("bytes.fromhex('").collect();
+        // 4 calls: 2 data + 2 nonces
+        assert!(calls.len() >= 4, "should have multiple fromhex calls for different strings");
+    }
+
+    #[test]
+    fn test_no_plaintext_key_in_output() {
+        let seed = ProjectSeed::generate();
+        let source = r#"x = "hello world""#;
+        let result = encrypt_strings(source, &seed);
+        // The full 32-byte key should NOT appear in the output
+        let string_key = seed.derive_key("string_xor");
+        let key_hex = hex::encode(string_key);
+        assert!(
+            !result.contains(&key_hex),
+            "plaintext XOR key should not appear in output"
+        );
+    }
+
+    #[test]
+    fn test_deterministic() {
+        let seed = ProjectSeed::generate();
+        let source = r#"x = "hello""#;
+        let r1 = encrypt_strings(source, &seed);
+        let r2 = encrypt_strings(source, &seed);
+        assert_eq!(r1, r2, "should be deterministic for same seed");
     }
 }

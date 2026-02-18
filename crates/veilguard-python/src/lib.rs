@@ -1,6 +1,9 @@
 pub mod bytecode;
+pub mod cff;
+pub mod integrity;
 pub mod strings;
 pub mod renamer;
+pub mod wrap;
 
 use std::path::{Path, PathBuf};
 use std::collections::HashMap;
@@ -26,6 +29,10 @@ pub fn obfuscate_file(
     let source = std::fs::read_to_string(source_path)?;
     let mut result = source.clone();
 
+    if config.obfuscation.flatten_control_flow {
+        result = cff::flatten_control_flow(&result, seed);
+    }
+
     if config.obfuscation.rename_identifiers {
         result = renamer::rename_identifiers(&result, seed);
     }
@@ -35,7 +42,7 @@ pub fn obfuscate_file(
     }
 
     if config.obfuscation.wrap_mode {
-        result = add_wrap_mode_header(&result);
+        result = wrap::wrap_functions(&result, seed);
     }
 
     if let Some(parent) = output_path.parent() {
@@ -78,7 +85,14 @@ pub fn obfuscate_dir(
     let pubkey_hex = derive_pubkey_hex(seed);
     let seed_hash_hex = hex::encode(seed.derive_key("runtime_auth"));
 
-    // Pass 1: Build global rename map across ALL files
+    // Pre-pass: Apply CFF before renaming so injected names get into the rename map
+    if config.obfuscation.flatten_control_flow {
+        for (_path, source) in file_sources.iter_mut() {
+            *source = cff::flatten_control_flow(source, seed);
+        }
+    }
+
+    // Pass 1: Build global rename map across ALL files (after CFF)
     let global_rename_map = if config.obfuscation.rename_identifiers {
         let sources_ref: Vec<(&str, &str)> = file_sources
             .iter()
@@ -100,6 +114,8 @@ pub fn obfuscate_dir(
     for (file_path, source) in &file_sources {
         let mut result = source.clone();
 
+        // CFF already applied in pre-pass (before rename map was built)
+
         if config.obfuscation.rename_identifiers {
             result = renamer::apply_rename_map(&result, &global_rename_map);
         }
@@ -109,7 +125,7 @@ pub fn obfuscate_dir(
         }
 
         if config.obfuscation.wrap_mode {
-            result = add_wrap_mode_header(&result);
+            result = wrap::wrap_functions(&result, seed);
         }
 
         // Inject runtime init into the entry point file
@@ -131,6 +147,9 @@ pub fn obfuscate_dir(
 
     // Write the VeilGuard import hook loader
     write_import_hook(output_dir)?;
+
+    // Generate integrity manifest (HMAC of all output files)
+    integrity::write_integrity_manifest(output_dir, seed)?;
 
     Ok(ObfuscateResult {
         processed_files: processed,
@@ -294,15 +313,3 @@ fn collect_py_files(dir: &Path, recursive: bool) -> anyhow::Result<Vec<PathBuf>>
     Ok(files)
 }
 
-fn add_wrap_mode_header(source: &str) -> String {
-    let header = r#"# VeilGuard wrap-mode runtime
-import sys as _vg_sys
-def __vg_enter__(_f):
-    """Decrypt function bytecode before execution."""
-    pass  # Native runtime replaces this
-def __vg_exit__(_f):
-    """Re-encrypt function bytecode after execution."""
-    pass  # Native runtime replaces this
-"#;
-    format!("{header}\n{source}")
-}
