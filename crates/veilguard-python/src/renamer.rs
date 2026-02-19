@@ -73,10 +73,18 @@ const PROTECTED: &[&str] = &[
 
 /// Build a global rename map by scanning multiple source files via AST.
 /// This is Pass 1 of the two-pass approach.
+///
+/// Returns (rename_map, module_scope_names):
+/// - rename_map: all renameable names → obfuscated names
+/// - module_scope_names: subset of names defined at module scope (top-level
+///   functions, classes, module-level assignments). Only these names are safe
+///   for attribute renaming (e.g., `module.func_name()`), because local
+///   variables and parameters can collide with stdlib method names (e.g.,
+///   `info` as a local var would break `logger.info()`).
 pub fn build_global_rename_map(
     sources: &[(&str, &str)], // [(filename, source_code)]
     seed: &ProjectSeed,
-) -> HashMap<String, String> {
+) -> (HashMap<String, String>, HashSet<String>) {
     let protected: HashSet<&str> = PROTECTED.iter().copied().collect();
 
     // Collect local module names (filenames without .py)
@@ -109,20 +117,40 @@ pub fn build_global_rename_map(
         }
     }
 
+    // Collect module-scope-only definitions (top-level functions, classes,
+    // module-level assignments). These are the only names safe for attribute
+    // renaming — they represent cross-file references like `module.func()`.
+    let mut module_scope_names: HashSet<String> = HashSet::new();
+    for (_, source) in sources {
+        if let Ok(stmts) = ast::Suite::parse(source, "<file>") {
+            collect_module_scope_definitions(&stmts, &full_protected, &mut module_scope_names);
+        }
+    }
+
     // Generate rename map
-    all_definitions
+    let rename_map = all_definitions
         .iter()
         .map(|name| {
             let obf = generate_obfuscated_name(seed, name);
             (name.clone(), obf)
         })
-        .collect()
+        .collect();
+
+    (rename_map, module_scope_names)
 }
 
 /// Rename identifiers in a single file using a pre-built global rename map.
 /// Hybrid approach: AST positions for ExprName nodes + source-text search for
 /// def/class definition names (which don't carry their own range in the AST).
-pub fn apply_rename_map(source: &str, rename_map: &HashMap<String, String>) -> String {
+///
+/// `module_scope_names` controls which names are eligible for attribute renaming
+/// (e.g., `obj.attr`). Only module-scope definitions should be renamed as
+/// attributes to avoid breaking stdlib method calls like `logger.info()`.
+pub fn apply_rename_map(
+    source: &str,
+    rename_map: &HashMap<String, String>,
+    module_scope_names: &HashSet<String>,
+) -> String {
     if rename_map.is_empty() {
         return source.to_string();
     }
@@ -134,7 +162,7 @@ pub fn apply_rename_map(source: &str, rename_map: &HashMap<String, String>) -> S
 
     // Collect all (start_byte, end_byte, replacement) positions from the AST
     let mut replacements: Vec<(usize, usize, String)> = Vec::new();
-    collect_name_positions(&stmts, source, rename_map, &mut replacements);
+    collect_name_positions(&stmts, source, rename_map, module_scope_names, &mut replacements);
 
     if replacements.is_empty() {
         return source.to_string();
@@ -160,8 +188,8 @@ pub fn apply_rename_map(source: &str, rename_map: &HashMap<String, String>) -> S
 /// Single-file rename (convenience wrapper — used when obfuscating a single file).
 pub fn rename_identifiers(source: &str, seed: &ProjectSeed) -> String {
     let sources = [("single.py", source)];
-    let rename_map = build_global_rename_map(&sources, seed);
-    apply_rename_map(source, &rename_map)
+    let (rename_map, module_scope_names) = build_global_rename_map(&sources, seed);
+    apply_rename_map(source, &rename_map, &module_scope_names)
 }
 
 // ── Pass 1: Collect definitions ───────────────────────────────────
@@ -260,6 +288,53 @@ fn is_local_import(import: &ast::StmtImportFrom, local_modules: &HashSet<String>
         }
     }
     false
+}
+
+/// Collect only module-scope (top-level) definitions: functions, classes, and
+/// module-level variable assignments. These names are safe for attribute renaming
+/// because they represent cross-file references (e.g., `module.func_name()`).
+/// Parameters, local variables, for-loop targets, etc. are NOT included because
+/// they can collide with stdlib method names (e.g., `info` as a local var would
+/// incorrectly rename `logger.info()` if treated as an attribute candidate).
+fn collect_module_scope_definitions(
+    stmts: &[ast::Stmt],
+    protected: &HashSet<String>,
+    definitions: &mut HashSet<String>,
+) {
+    for stmt in stmts {
+        match stmt {
+            ast::Stmt::FunctionDef(f) => {
+                try_add_name(f.name.as_str(), protected, definitions);
+                // Don't recurse into function bodies — those are local scope
+            }
+            ast::Stmt::AsyncFunctionDef(f) => {
+                try_add_name(f.name.as_str(), protected, definitions);
+            }
+            ast::Stmt::ClassDef(c) => {
+                try_add_name(c.name.as_str(), protected, definitions);
+                // Don't recurse into class bodies — methods are excluded anyway
+            }
+            ast::Stmt::Assign(a) => {
+                for target in &a.targets {
+                    collect_target_definitions(target, protected, definitions);
+                }
+            }
+            ast::Stmt::AnnAssign(a) => {
+                collect_target_definitions(&a.target, protected, definitions);
+            }
+            // Recurse into if/try at module level (e.g., `if __name__ == "__main__":`)
+            ast::Stmt::If(s) => {
+                collect_module_scope_definitions(&s.body, protected, definitions);
+                collect_module_scope_definitions(&s.orelse, protected, definitions);
+            }
+            ast::Stmt::Try(s) => {
+                collect_module_scope_definitions(&s.body, protected, definitions);
+                collect_module_scope_definitions(&s.orelse, protected, definitions);
+                collect_module_scope_definitions(&s.finalbody, protected, definitions);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Collect all renameable identifier definitions from the AST.
@@ -542,124 +617,155 @@ fn collect_name_positions(
     stmts: &[ast::Stmt],
     source: &str,
     rename_map: &HashMap<String, String>,
+    module_scope_names: &HashSet<String>,
     positions: &mut Vec<(usize, usize, String)>,
+) {
+    collect_name_positions_inner(stmts, source, rename_map, module_scope_names, positions, false);
+}
+
+fn collect_name_positions_inner(
+    stmts: &[ast::Stmt],
+    source: &str,
+    rename_map: &HashMap<String, String>,
+    module_scope_names: &HashSet<String>,
+    positions: &mut Vec<(usize, usize, String)>,
+    in_class: bool,
 ) {
     for stmt in stmts {
         match stmt {
             ast::Stmt::FunctionDef(f) => {
-                add_identifier_position(&f.name, &f.range, "def ", source, rename_map, positions);
-                collect_args_positions(&f.args, rename_map, positions);
+                // Don't rename method names inside classes — they're accessed via
+                // attribute syntax and keyword arguments can't be renamed
+                if !in_class {
+                    add_identifier_position(&f.name, &f.range, "def ", source, rename_map, positions);
+                }
+                collect_args_positions(&f.args, rename_map, module_scope_names, positions);
                 for dec in &f.decorator_list {
-                    collect_expr_positions(dec, rename_map, positions);
+                    collect_expr_positions(dec, rename_map, module_scope_names, positions);
                 }
                 if let Some(ref ret) = f.returns {
-                    collect_expr_positions(ret, rename_map, positions);
+                    collect_expr_positions(ret, rename_map, module_scope_names, positions);
                 }
-                collect_name_positions(&f.body, source, rename_map, positions);
+                // Method bodies are NOT in class scope — local variables inside methods
+                // should still be renamed normally
+                collect_name_positions_inner(&f.body, source, rename_map, module_scope_names, positions, false);
             }
             ast::Stmt::AsyncFunctionDef(f) => {
-                add_identifier_position(&f.name, &f.range, "def ", source, rename_map, positions);
-                collect_args_positions(&f.args, rename_map, positions);
+                if !in_class {
+                    add_identifier_position(&f.name, &f.range, "def ", source, rename_map, positions);
+                }
+                collect_args_positions(&f.args, rename_map, module_scope_names, positions);
                 for dec in &f.decorator_list {
-                    collect_expr_positions(dec, rename_map, positions);
+                    collect_expr_positions(dec, rename_map, module_scope_names, positions);
                 }
                 if let Some(ref ret) = f.returns {
-                    collect_expr_positions(ret, rename_map, positions);
+                    collect_expr_positions(ret, rename_map, module_scope_names, positions);
                 }
-                collect_name_positions(&f.body, source, rename_map, positions);
+                collect_name_positions_inner(&f.body, source, rename_map, module_scope_names, positions, false);
             }
             ast::Stmt::ClassDef(c) => {
                 add_identifier_position(&c.name, &c.range, "class ", source, rename_map, positions);
                 for base in &c.bases {
-                    collect_expr_positions(base, rename_map, positions);
+                    collect_expr_positions(base, rename_map, module_scope_names, positions);
                 }
                 for kw in &c.keywords {
-                    collect_expr_positions(&kw.value, rename_map, positions);
+                    collect_expr_positions(&kw.value, rename_map, module_scope_names, positions);
                 }
                 for dec in &c.decorator_list {
-                    collect_expr_positions(dec, rename_map, positions);
+                    collect_expr_positions(dec, rename_map, module_scope_names, positions);
                 }
-                collect_name_positions(&c.body, source, rename_map, positions);
+                // Class body: set in_class=true so attribute definitions are preserved
+                collect_name_positions_inner(&c.body, source, rename_map, module_scope_names, positions, true);
             }
             ast::Stmt::Assign(a) => {
-                for target in &a.targets {
-                    collect_expr_positions(target, rename_map, positions);
+                if !in_class {
+                    // Only rename assignment targets outside class bodies.
+                    // Class-level attributes (e.g., `name = "default"`) are accessed
+                    // via attribute syntax or keyword arguments which can't be renamed.
+                    for target in &a.targets {
+                        collect_expr_positions(target, rename_map, module_scope_names, positions);
+                    }
                 }
-                collect_expr_positions(&a.value, rename_map, positions);
+                collect_expr_positions(&a.value, rename_map, module_scope_names, positions);
             }
             ast::Stmt::AnnAssign(a) => {
-                collect_expr_positions(&a.target, rename_map, positions);
-                collect_expr_positions(&a.annotation, rename_map, positions);
+                if !in_class {
+                    // Only rename annotated assignment targets outside class bodies.
+                    // Class-level field definitions (e.g., `symbol: str` in a dataclass)
+                    // must keep their original names for keyword argument compatibility.
+                    collect_expr_positions(&a.target, rename_map, module_scope_names, positions);
+                }
+                collect_expr_positions(&a.annotation, rename_map, module_scope_names, positions);
                 if let Some(ref val) = a.value {
-                    collect_expr_positions(val, rename_map, positions);
+                    collect_expr_positions(val, rename_map, module_scope_names, positions);
                 }
             }
             ast::Stmt::AugAssign(a) => {
-                collect_expr_positions(&a.target, rename_map, positions);
-                collect_expr_positions(&a.value, rename_map, positions);
+                collect_expr_positions(&a.target, rename_map, module_scope_names, positions);
+                collect_expr_positions(&a.value, rename_map, module_scope_names, positions);
             }
             ast::Stmt::For(f) => {
-                collect_expr_positions(&f.target, rename_map, positions);
-                collect_expr_positions(&f.iter, rename_map, positions);
-                collect_name_positions(&f.body, source, rename_map, positions);
-                collect_name_positions(&f.orelse, source, rename_map, positions);
+                collect_expr_positions(&f.target, rename_map, module_scope_names, positions);
+                collect_expr_positions(&f.iter, rename_map, module_scope_names, positions);
+                collect_name_positions_inner(&f.body, source, rename_map, module_scope_names, positions, in_class);
+                collect_name_positions_inner(&f.orelse, source, rename_map, module_scope_names, positions, in_class);
             }
             ast::Stmt::AsyncFor(f) => {
-                collect_expr_positions(&f.target, rename_map, positions);
-                collect_expr_positions(&f.iter, rename_map, positions);
-                collect_name_positions(&f.body, source, rename_map, positions);
-                collect_name_positions(&f.orelse, source, rename_map, positions);
+                collect_expr_positions(&f.target, rename_map, module_scope_names, positions);
+                collect_expr_positions(&f.iter, rename_map, module_scope_names, positions);
+                collect_name_positions_inner(&f.body, source, rename_map, module_scope_names, positions, in_class);
+                collect_name_positions_inner(&f.orelse, source, rename_map, module_scope_names, positions, in_class);
             }
             ast::Stmt::While(w) => {
-                collect_expr_positions(&w.test, rename_map, positions);
-                collect_name_positions(&w.body, source, rename_map, positions);
-                collect_name_positions(&w.orelse, source, rename_map, positions);
+                collect_expr_positions(&w.test, rename_map, module_scope_names, positions);
+                collect_name_positions_inner(&w.body, source, rename_map, module_scope_names, positions, in_class);
+                collect_name_positions_inner(&w.orelse, source, rename_map, module_scope_names, positions, in_class);
             }
             ast::Stmt::If(s) => {
-                collect_expr_positions(&s.test, rename_map, positions);
-                collect_name_positions(&s.body, source, rename_map, positions);
-                collect_name_positions(&s.orelse, source, rename_map, positions);
+                collect_expr_positions(&s.test, rename_map, module_scope_names, positions);
+                collect_name_positions_inner(&s.body, source, rename_map, module_scope_names, positions, in_class);
+                collect_name_positions_inner(&s.orelse, source, rename_map, module_scope_names, positions, in_class);
             }
             ast::Stmt::With(w) => {
                 for item in &w.items {
-                    collect_expr_positions(&item.context_expr, rename_map, positions);
+                    collect_expr_positions(&item.context_expr, rename_map, module_scope_names, positions);
                     if let Some(ref vars) = item.optional_vars {
-                        collect_expr_positions(vars, rename_map, positions);
+                        collect_expr_positions(vars, rename_map, module_scope_names, positions);
                     }
                 }
-                collect_name_positions(&w.body, source, rename_map, positions);
+                collect_name_positions_inner(&w.body, source, rename_map, module_scope_names, positions, in_class);
             }
             ast::Stmt::AsyncWith(w) => {
                 for item in &w.items {
-                    collect_expr_positions(&item.context_expr, rename_map, positions);
+                    collect_expr_positions(&item.context_expr, rename_map, module_scope_names, positions);
                     if let Some(ref vars) = item.optional_vars {
-                        collect_expr_positions(vars, rename_map, positions);
+                        collect_expr_positions(vars, rename_map, module_scope_names, positions);
                     }
                 }
-                collect_name_positions(&w.body, source, rename_map, positions);
+                collect_name_positions_inner(&w.body, source, rename_map, module_scope_names, positions, in_class);
             }
             ast::Stmt::Return(r) => {
                 if let Some(ref val) = r.value {
-                    collect_expr_positions(val, rename_map, positions);
+                    collect_expr_positions(val, rename_map, module_scope_names, positions);
                 }
             }
             ast::Stmt::Delete(d) => {
                 for target in &d.targets {
-                    collect_expr_positions(target, rename_map, positions);
+                    collect_expr_positions(target, rename_map, module_scope_names, positions);
                 }
             }
             ast::Stmt::Raise(r) => {
                 if let Some(ref exc) = r.exc {
-                    collect_expr_positions(exc, rename_map, positions);
+                    collect_expr_positions(exc, rename_map, module_scope_names, positions);
                 }
                 if let Some(ref cause) = r.cause {
-                    collect_expr_positions(cause, rename_map, positions);
+                    collect_expr_positions(cause, rename_map, module_scope_names, positions);
                 }
             }
             ast::Stmt::Assert(a) => {
-                collect_expr_positions(&a.test, rename_map, positions);
+                collect_expr_positions(&a.test, rename_map, module_scope_names, positions);
                 if let Some(ref msg) = a.msg {
-                    collect_expr_positions(msg, rename_map, positions);
+                    collect_expr_positions(msg, rename_map, module_scope_names, positions);
                 }
             }
             ast::Stmt::Import(import) => {
@@ -713,11 +819,11 @@ fn collect_name_positions(
                 }
             }
             ast::Stmt::Try(t) => {
-                collect_name_positions(&t.body, source, rename_map, positions);
+                collect_name_positions_inner(&t.body, source, rename_map, module_scope_names, positions, in_class);
                 for handler in &t.handlers {
                     let ast::ExceptHandler::ExceptHandler(h) = handler; {
                         if let Some(ref typ) = h.type_ {
-                            collect_expr_positions(typ, rename_map, positions);
+                            collect_expr_positions(typ, rename_map, module_scope_names, positions);
                         }
                         // The `as name` in except handler
                         if let Some(ref name) = h.name {
@@ -725,32 +831,32 @@ fn collect_name_positions(
                                 add_except_handler_name(h, name.as_str(), replacement, source, positions);
                             }
                         }
-                        collect_name_positions(&h.body, source, rename_map, positions);
+                        collect_name_positions_inner(&h.body, source, rename_map, module_scope_names, positions, in_class);
                     }
                 }
-                collect_name_positions(&t.orelse, source, rename_map, positions);
-                collect_name_positions(&t.finalbody, source, rename_map, positions);
+                collect_name_positions_inner(&t.orelse, source, rename_map, module_scope_names, positions, in_class);
+                collect_name_positions_inner(&t.finalbody, source, rename_map, module_scope_names, positions, in_class);
             }
             ast::Stmt::TryStar(t) => {
-                collect_name_positions(&t.body, source, rename_map, positions);
+                collect_name_positions_inner(&t.body, source, rename_map, module_scope_names, positions, in_class);
                 for handler in &t.handlers {
                     let ast::ExceptHandler::ExceptHandler(h) = handler; {
                         if let Some(ref typ) = h.type_ {
-                            collect_expr_positions(typ, rename_map, positions);
+                            collect_expr_positions(typ, rename_map, module_scope_names, positions);
                         }
                         if let Some(ref name) = h.name {
                             if let Some(replacement) = rename_map.get(name.as_str()) {
                                 add_except_handler_name(h, name.as_str(), replacement, source, positions);
                             }
                         }
-                        collect_name_positions(&h.body, source, rename_map, positions);
+                        collect_name_positions_inner(&h.body, source, rename_map, module_scope_names, positions, in_class);
                     }
                 }
-                collect_name_positions(&t.orelse, source, rename_map, positions);
-                collect_name_positions(&t.finalbody, source, rename_map, positions);
+                collect_name_positions_inner(&t.orelse, source, rename_map, module_scope_names, positions, in_class);
+                collect_name_positions_inner(&t.finalbody, source, rename_map, module_scope_names, positions, in_class);
             }
             ast::Stmt::Expr(e) => {
-                collect_expr_positions(&e.value, rename_map, positions);
+                collect_expr_positions(&e.value, rename_map, module_scope_names, positions);
             }
             ast::Stmt::Global(_g) => {
                 // Global names are references to module-level names — they don't define
@@ -762,13 +868,13 @@ fn collect_name_positions(
                 // Same as Global
             }
             ast::Stmt::Match(m) => {
-                collect_expr_positions(&m.subject, rename_map, positions);
+                collect_expr_positions(&m.subject, rename_map, module_scope_names, positions);
                 for case in &m.cases {
                     collect_pattern_positions(&case.pattern, rename_map, positions);
                     if let Some(ref guard) = case.guard {
-                        collect_expr_positions(guard, rename_map, positions);
+                        collect_expr_positions(guard, rename_map, module_scope_names, positions);
                     }
-                    collect_name_positions(&case.body, source, rename_map, positions);
+                    collect_name_positions_inner(&case.body, source, rename_map, module_scope_names, positions, in_class);
                 }
             }
             _ => {} // Pass, Break, Continue — no names
@@ -777,9 +883,11 @@ fn collect_name_positions(
 }
 
 /// Collect positions of renameable names within expressions.
+/// `module_scope_names` limits attribute renaming to only module-scope definitions.
 fn collect_expr_positions(
     expr: &ast::Expr,
     rename_map: &HashMap<String, String>,
+    module_scope_names: &HashSet<String>,
     positions: &mut Vec<(usize, usize, String)>,
 ) {
     match expr {
@@ -792,160 +900,164 @@ fn collect_expr_positions(
         }
         ast::Expr::Attribute(attr) => {
             // Rename the object part (e.g., `obj` in `obj.method`)
-            collect_expr_positions(&attr.value, rename_map, positions);
-            // Also rename the attribute name if it's in the rename map.
-            // This handles cross-file references like `module.func_name()`.
-            // Safe because class method names are never added to the rename map
-            // (skipped by the in_class flag in collect_definitions_inner).
-            if let Some(replacement) = rename_map.get(attr.attr.as_str()) {
-                let attr_end = attr.range.end().to_usize();
-                let attr_start = attr_end - attr.attr.as_str().len();
-                positions.push((attr_start, attr_end, replacement.clone()));
+            collect_expr_positions(&attr.value, rename_map, module_scope_names, positions);
+            // Only rename the attribute name if it was defined at module scope.
+            // This handles cross-file references like `module.func_name()` while
+            // avoiding breakage of stdlib method calls like `logger.info()`.
+            // A name like `info` might be in the rename map (from a local variable
+            // definition), but it's NOT a module-scope name, so `.info` attributes
+            // won't be touched.
+            if module_scope_names.contains(attr.attr.as_str()) {
+                if let Some(replacement) = rename_map.get(attr.attr.as_str()) {
+                    let attr_end = attr.range.end().to_usize();
+                    let attr_start = attr_end - attr.attr.as_str().len();
+                    positions.push((attr_start, attr_end, replacement.clone()));
+                }
             }
         }
         ast::Expr::Call(call) => {
-            collect_expr_positions(&call.func, rename_map, positions);
+            collect_expr_positions(&call.func, rename_map, module_scope_names, positions);
             for arg in &call.args {
-                collect_expr_positions(arg, rename_map, positions);
+                collect_expr_positions(arg, rename_map, module_scope_names, positions);
             }
             for kw in &call.keywords {
-                collect_expr_positions(&kw.value, rename_map, positions);
+                collect_expr_positions(&kw.value, rename_map, module_scope_names, positions);
             }
         }
         ast::Expr::BoolOp(bo) => {
             for val in &bo.values {
-                collect_expr_positions(val, rename_map, positions);
+                collect_expr_positions(val, rename_map, module_scope_names, positions);
             }
         }
         ast::Expr::BinOp(bo) => {
-            collect_expr_positions(&bo.left, rename_map, positions);
-            collect_expr_positions(&bo.right, rename_map, positions);
+            collect_expr_positions(&bo.left, rename_map, module_scope_names, positions);
+            collect_expr_positions(&bo.right, rename_map, module_scope_names, positions);
         }
         ast::Expr::UnaryOp(uo) => {
-            collect_expr_positions(&uo.operand, rename_map, positions);
+            collect_expr_positions(&uo.operand, rename_map, module_scope_names, positions);
         }
         ast::Expr::Compare(cmp) => {
-            collect_expr_positions(&cmp.left, rename_map, positions);
+            collect_expr_positions(&cmp.left, rename_map, module_scope_names, positions);
             for comp in &cmp.comparators {
-                collect_expr_positions(comp, rename_map, positions);
+                collect_expr_positions(comp, rename_map, module_scope_names, positions);
             }
         }
         ast::Expr::IfExp(ie) => {
-            collect_expr_positions(&ie.test, rename_map, positions);
-            collect_expr_positions(&ie.body, rename_map, positions);
-            collect_expr_positions(&ie.orelse, rename_map, positions);
+            collect_expr_positions(&ie.test, rename_map, module_scope_names, positions);
+            collect_expr_positions(&ie.body, rename_map, module_scope_names, positions);
+            collect_expr_positions(&ie.orelse, rename_map, module_scope_names, positions);
         }
         ast::Expr::NamedExpr(ne) => {
-            collect_expr_positions(&ne.target, rename_map, positions);
-            collect_expr_positions(&ne.value, rename_map, positions);
+            collect_expr_positions(&ne.target, rename_map, module_scope_names, positions);
+            collect_expr_positions(&ne.value, rename_map, module_scope_names, positions);
         }
         ast::Expr::Lambda(l) => {
-            collect_args_positions(&l.args, rename_map, positions);
-            collect_expr_positions(&l.body, rename_map, positions);
+            collect_args_positions(&l.args, rename_map, module_scope_names, positions);
+            collect_expr_positions(&l.body, rename_map, module_scope_names, positions);
         }
         ast::Expr::Tuple(t) => {
             for elt in &t.elts {
-                collect_expr_positions(elt, rename_map, positions);
+                collect_expr_positions(elt, rename_map, module_scope_names, positions);
             }
         }
         ast::Expr::List(l) => {
             for elt in &l.elts {
-                collect_expr_positions(elt, rename_map, positions);
+                collect_expr_positions(elt, rename_map, module_scope_names, positions);
             }
         }
         ast::Expr::Set(s) => {
             for elt in &s.elts {
-                collect_expr_positions(elt, rename_map, positions);
+                collect_expr_positions(elt, rename_map, module_scope_names, positions);
             }
         }
         ast::Expr::Dict(d) => {
             for key in &d.keys {
                 if let Some(k) = key {
-                    collect_expr_positions(k, rename_map, positions);
+                    collect_expr_positions(k, rename_map, module_scope_names, positions);
                 }
             }
             for val in &d.values {
-                collect_expr_positions(val, rename_map, positions);
+                collect_expr_positions(val, rename_map, module_scope_names, positions);
             }
         }
         ast::Expr::Subscript(sub) => {
-            collect_expr_positions(&sub.value, rename_map, positions);
-            collect_expr_positions(&sub.slice, rename_map, positions);
+            collect_expr_positions(&sub.value, rename_map, module_scope_names, positions);
+            collect_expr_positions(&sub.slice, rename_map, module_scope_names, positions);
         }
         ast::Expr::Starred(s) => {
-            collect_expr_positions(&s.value, rename_map, positions);
+            collect_expr_positions(&s.value, rename_map, module_scope_names, positions);
         }
         ast::Expr::Slice(s) => {
             if let Some(ref lower) = s.lower {
-                collect_expr_positions(lower, rename_map, positions);
+                collect_expr_positions(lower, rename_map, module_scope_names, positions);
             }
             if let Some(ref upper) = s.upper {
-                collect_expr_positions(upper, rename_map, positions);
+                collect_expr_positions(upper, rename_map, module_scope_names, positions);
             }
             if let Some(ref step) = s.step {
-                collect_expr_positions(step, rename_map, positions);
+                collect_expr_positions(step, rename_map, module_scope_names, positions);
             }
         }
         ast::Expr::Await(a) => {
-            collect_expr_positions(&a.value, rename_map, positions);
+            collect_expr_positions(&a.value, rename_map, module_scope_names, positions);
         }
         ast::Expr::Yield(y) => {
             if let Some(ref val) = y.value {
-                collect_expr_positions(val, rename_map, positions);
+                collect_expr_positions(val, rename_map, module_scope_names, positions);
             }
         }
         ast::Expr::YieldFrom(yf) => {
-            collect_expr_positions(&yf.value, rename_map, positions);
+            collect_expr_positions(&yf.value, rename_map, module_scope_names, positions);
         }
         ast::Expr::ListComp(c) => {
-            collect_expr_positions(&c.elt, rename_map, positions);
+            collect_expr_positions(&c.elt, rename_map, module_scope_names, positions);
             for comp in &c.generators {
-                collect_expr_positions(&comp.target, rename_map, positions);
-                collect_expr_positions(&comp.iter, rename_map, positions);
+                collect_expr_positions(&comp.target, rename_map, module_scope_names, positions);
+                collect_expr_positions(&comp.iter, rename_map, module_scope_names, positions);
                 for cond in &comp.ifs {
-                    collect_expr_positions(cond, rename_map, positions);
+                    collect_expr_positions(cond, rename_map, module_scope_names, positions);
                 }
             }
         }
         ast::Expr::SetComp(c) => {
-            collect_expr_positions(&c.elt, rename_map, positions);
+            collect_expr_positions(&c.elt, rename_map, module_scope_names, positions);
             for comp in &c.generators {
-                collect_expr_positions(&comp.target, rename_map, positions);
-                collect_expr_positions(&comp.iter, rename_map, positions);
+                collect_expr_positions(&comp.target, rename_map, module_scope_names, positions);
+                collect_expr_positions(&comp.iter, rename_map, module_scope_names, positions);
                 for cond in &comp.ifs {
-                    collect_expr_positions(cond, rename_map, positions);
+                    collect_expr_positions(cond, rename_map, module_scope_names, positions);
                 }
             }
         }
         ast::Expr::DictComp(c) => {
-            collect_expr_positions(&c.key, rename_map, positions);
-            collect_expr_positions(&c.value, rename_map, positions);
+            collect_expr_positions(&c.key, rename_map, module_scope_names, positions);
+            collect_expr_positions(&c.value, rename_map, module_scope_names, positions);
             for comp in &c.generators {
-                collect_expr_positions(&comp.target, rename_map, positions);
-                collect_expr_positions(&comp.iter, rename_map, positions);
+                collect_expr_positions(&comp.target, rename_map, module_scope_names, positions);
+                collect_expr_positions(&comp.iter, rename_map, module_scope_names, positions);
                 for cond in &comp.ifs {
-                    collect_expr_positions(cond, rename_map, positions);
+                    collect_expr_positions(cond, rename_map, module_scope_names, positions);
                 }
             }
         }
         ast::Expr::GeneratorExp(c) => {
-            collect_expr_positions(&c.elt, rename_map, positions);
+            collect_expr_positions(&c.elt, rename_map, module_scope_names, positions);
             for comp in &c.generators {
-                collect_expr_positions(&comp.target, rename_map, positions);
-                collect_expr_positions(&comp.iter, rename_map, positions);
+                collect_expr_positions(&comp.target, rename_map, module_scope_names, positions);
+                collect_expr_positions(&comp.iter, rename_map, module_scope_names, positions);
                 for cond in &comp.ifs {
-                    collect_expr_positions(cond, rename_map, positions);
+                    collect_expr_positions(cond, rename_map, module_scope_names, positions);
                 }
             }
         }
         ast::Expr::JoinedStr(js) => {
             // F-string: rename names inside interpolation expressions
             for val in &js.values {
-                collect_expr_positions(val, rename_map, positions);
+                collect_expr_positions(val, rename_map, module_scope_names, positions);
             }
         }
         ast::Expr::FormattedValue(fv) => {
-            collect_expr_positions(&fv.value, rename_map, positions);
+            collect_expr_positions(&fv.value, rename_map, module_scope_names, positions);
         }
         ast::Expr::Constant(_) => {} // String/number literals — no names
     }
@@ -955,6 +1067,7 @@ fn collect_expr_positions(
 fn collect_args_positions(
     args: &ast::Arguments,
     rename_map: &HashMap<String, String>,
+    module_scope_names: &HashSet<String>,
     positions: &mut Vec<(usize, usize, String)>,
 ) {
     let all_args = args
@@ -971,10 +1084,10 @@ fn collect_args_positions(
             positions.push((start, end, replacement.clone()));
         }
         if let Some(ref annotation) = arg.annotation {
-            collect_expr_positions(annotation, rename_map, positions);
+            collect_expr_positions(annotation, rename_map, module_scope_names, positions);
         }
         if let Some(ref default) = arg_with_default.default {
-            collect_expr_positions(default, rename_map, positions);
+            collect_expr_positions(default, rename_map, module_scope_names, positions);
         }
     }
     if let Some(ref vararg) = args.vararg {
@@ -984,7 +1097,7 @@ fn collect_args_positions(
             positions.push((start, end, replacement.clone()));
         }
         if let Some(ref annotation) = vararg.annotation {
-            collect_expr_positions(annotation, rename_map, positions);
+            collect_expr_positions(annotation, rename_map, module_scope_names, positions);
         }
     }
     if let Some(ref kwarg) = args.kwarg {
@@ -994,7 +1107,7 @@ fn collect_args_positions(
             positions.push((start, end, replacement.clone()));
         }
         if let Some(ref annotation) = kwarg.annotation {
-            collect_expr_positions(annotation, rename_map, positions);
+            collect_expr_positions(annotation, rename_map, module_scope_names, positions);
         }
     }
 }
@@ -1113,10 +1226,10 @@ mod tests {
         let file_b = "from services import UserService\n\nsvc = UserService()\nresult = svc.get_user()";
 
         let sources = vec![("services.py", file_a), ("main.py", file_b)];
-        let rename_map = build_global_rename_map(&sources, &seed);
+        let (rename_map, module_scope) = build_global_rename_map(&sources, &seed);
 
-        let result_a = apply_rename_map(file_a, &rename_map);
-        let result_b = apply_rename_map(file_b, &rename_map);
+        let result_a = apply_rename_map(file_a, &rename_map, &module_scope);
+        let result_b = apply_rename_map(file_b, &rename_map, &module_scope);
 
         // UserService should be renamed in both files
         assert!(!result_a.contains("UserService"));
@@ -1134,9 +1247,9 @@ mod tests {
         let source = "from fastapi import FastAPI, Depends\nfrom pydantic import BaseModel\n\napp = FastAPI()\n\nclass UserCreate(BaseModel):\n    username = 'test'";
 
         let sources = vec![("main.py", source)];
-        let rename_map = build_global_rename_map(&sources, &seed);
+        let (rename_map, module_scope) = build_global_rename_map(&sources, &seed);
 
-        let result = apply_rename_map(source, &rename_map);
+        let result = apply_rename_map(source, &rename_map, &module_scope);
 
         // External imports must not be renamed
         assert!(result.contains("FastAPI"));
@@ -1223,17 +1336,68 @@ mod tests {
     #[test]
     fn test_cross_file_attribute_renamed() {
         let seed = ProjectSeed::generate();
-        // list_dags is a module-level function → in rename map
+        // list_dags is a module-level function → in rename map AND module_scope
         // When accessed as airflow.list_dags(), the attr should also be renamed
         let file_a = "async def list_dags():\n    return []";
         let file_b = "import airflow\nresult = airflow.list_dags()";
 
         let sources = vec![("airflow.py", file_a), ("main.py", file_b)];
-        let rename_map = build_global_rename_map(&sources, &seed);
-        let result_b = apply_rename_map(file_b, &rename_map);
+        let (rename_map, module_scope) = build_global_rename_map(&sources, &seed);
+        let result_b = apply_rename_map(file_b, &rename_map, &module_scope);
 
         // The attribute access should be renamed to match the definition
         let new_name = rename_map.get("list_dags").unwrap();
         assert!(result_b.contains(&format!("airflow.{new_name}()")));
+    }
+
+    #[test]
+    fn test_class_field_names_preserved() {
+        let seed = ProjectSeed::generate();
+        // Class field names (dataclass/Pydantic) must not be renamed, because
+        // keyword arguments in constructors can't be renamed.
+        // `symbol` also appears as a function parameter elsewhere → in rename_map.
+        let file_a = "from dataclasses import dataclass\n\n@dataclass\nclass Signal:\n    symbol: str\n    action: str\n    confidence: float";
+        let file_b = "from signal_mod import Signal\n\ndef make_signal(symbol: str):\n    return Signal(symbol=symbol, action='BUY', confidence=0.8)";
+
+        let sources = vec![("signal_mod.py", file_a), ("main.py", file_b)];
+        let (rename_map, module_scope) = build_global_rename_map(&sources, &seed);
+
+        let result_a = apply_rename_map(file_a, &rename_map, &module_scope);
+        let result_b = apply_rename_map(file_b, &rename_map, &module_scope);
+
+        // Class field names should be preserved in the class definition
+        assert!(result_a.contains("symbol: str"), "class field `symbol` should be preserved, got:\n{result_a}");
+        assert!(result_a.contains("action: str"), "class field `action` should be preserved, got:\n{result_a}");
+        assert!(result_a.contains("confidence: float"), "class field `confidence` should be preserved, got:\n{result_a}");
+
+        // But the parameter `symbol` in the function should be renamed
+        assert!(!result_b.contains("def make_signal(symbol"), "parameter `symbol` should be renamed, got:\n{result_b}");
+
+        // Keyword argument `symbol=` in the constructor call should NOT be renamed
+        // (keyword args are never touched by the renamer)
+        assert!(result_b.contains("symbol="), "keyword arg should be preserved, got:\n{result_b}");
+    }
+
+    #[test]
+    fn test_local_var_does_not_rename_attribute() {
+        let seed = ProjectSeed::generate();
+        // `info` as a local variable should NOT cause `logger.info()` to be renamed.
+        // `info` will be in the rename map (it's a renameable name), but NOT in
+        // module_scope_names (it's defined inside a function, not at module scope).
+        let source = "import structlog\nlogger = structlog.get_logger()\ndef get_account():\n    info = 42\n    logger.info('got it')\n    return info";
+        let sources = vec![("client.py", source)];
+        let (rename_map, module_scope) = build_global_rename_map(&sources, &seed);
+        let result = apply_rename_map(source, &rename_map, &module_scope);
+
+        // `info` as a standalone name SHOULD be in the rename map
+        assert!(rename_map.contains_key("info"));
+        // `info` should NOT be in the module_scope set (it's a local variable)
+        assert!(!module_scope.contains("info"), "info should not be module-scope");
+        // `.info(` attribute access should NOT be renamed
+        assert!(result.contains(".info("), "logger.info() should be preserved, got: {result}");
+        // The local variable `info` should still be renamed as a Name reference
+        let info_renamed = rename_map.get("info").unwrap();
+        assert!(result.contains(&format!("{info_renamed} = 42")),
+            "local var `info` should be renamed, got: {result}");
     }
 }

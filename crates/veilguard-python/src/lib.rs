@@ -7,7 +7,7 @@ pub mod renamer;
 pub mod wrap;
 
 use std::path::{Path, PathBuf};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use veilguard_core::{ProjectSeed, VeilGuardConfig};
 
 /// Result of an obfuscation run — returned to the CLI for post-processing.
@@ -94,7 +94,7 @@ pub fn obfuscate_dir(
     }
 
     // Pass 1: Build global rename map across ALL files (after CFF)
-    let global_rename_map = if config.obfuscation.rename_identifiers {
+    let (global_rename_map, module_scope_names) = if config.obfuscation.rename_identifiers {
         let sources_ref: Vec<(&str, &str)> = file_sources
             .iter()
             .map(|(p, s)| {
@@ -104,7 +104,7 @@ pub fn obfuscate_dir(
             .collect();
         renamer::build_global_rename_map(&sources_ref, seed)
     } else {
-        HashMap::new()
+        (HashMap::new(), HashSet::new())
     };
 
     // Determine which file is the entry point
@@ -118,7 +118,7 @@ pub fn obfuscate_dir(
         // CFF already applied in pre-pass (before rename map was built)
 
         if config.obfuscation.rename_identifiers {
-            result = renamer::apply_rename_map(&result, &global_rename_map);
+            result = renamer::apply_rename_map(&result, &global_rename_map, &module_scope_names);
         }
 
         if config.obfuscation.encrypt_strings {
