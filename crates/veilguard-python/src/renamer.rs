@@ -168,15 +168,49 @@ pub fn apply_rename_map(
         return source.to_string();
     }
 
+    // Build a reverse map (replacement → original) for position validation.
+    // rustpython-parser 0.4.0 has a known bug: TextRange for Name nodes inside
+    // f-string FormattedValue expressions starts one byte too early (at the `{`
+    // delimiter instead of the first identifier character). This causes replacements
+    // like `{MARKETS_DIR}` → `_vg_XR}` (consuming `{MARKETS_DI` and leaving `R}`).
+    // We detect and correct this by verifying source[start..end] == original name.
+    let reverse_map: HashMap<String, String> = rename_map
+        .iter()
+        .map(|(k, v)| (v.clone(), k.clone()))
+        .collect();
+
+    let mut validated: Vec<(usize, usize, String)> = replacements
+        .into_iter()
+        .filter_map(|(start, end, repl)| {
+            let original = reverse_map.get(&repl)?;
+            let orig = original.as_str();
+            if source.get(start..end) == Some(orig) {
+                // Range is correct — use as-is
+                Some((start, end, repl))
+            } else if end + 1 <= source.len()
+                && source.get(start + 1..end + 1) == Some(orig)
+            {
+                // Off-by-1: rustpython included the `{` in the start offset.
+                // Shift both bounds right by one to hit the actual identifier.
+                Some((start + 1, end + 1, repl))
+            } else {
+                // Position is invalid for an unknown reason — skip this occurrence.
+                // This is safe: the identifier will still be renamed in any
+                // non-f-string context where rustpython reports correct ranges.
+                None
+            }
+        })
+        .collect();
+
     // Sort by start position descending — replace from end to start so offsets stay valid
-    replacements.sort_by(|a, b| b.0.cmp(&a.0));
+    validated.sort_by(|a, b| b.0.cmp(&a.0));
 
     // Deduplicate: if two replacements start at the same position, keep only the first
-    replacements.dedup_by(|a, b| a.0 == b.0);
+    validated.dedup_by(|a, b| a.0 == b.0);
 
     // Apply replacements
     let mut result = source.to_string();
-    for (start, end, replacement) in &replacements {
+    for (start, end, replacement) in &validated {
         if *end <= result.len() && *start < *end && !replacement.is_empty() {
             result.replace_range(*start..*end, replacement);
         }
@@ -360,14 +394,16 @@ fn collect_definitions_inner(
                 if !in_class {
                     try_add_name(f.name.as_str(), protected, definitions);
                 }
-                collect_param_definitions(&f.args, protected, definitions);
+                // Don't rename function parameters: Python keyword argument call sites
+                // use the parameter name as a string key. Renaming parameters without also
+                // renaming all keyword argument call sites (which requires type inference)
+                // breaks cross-module calls like super().__init__(name=...).
                 collect_definitions_inner(&f.body, protected, definitions, false);
             }
             ast::Stmt::AsyncFunctionDef(f) => {
                 if !in_class {
                     try_add_name(f.name.as_str(), protected, definitions);
                 }
-                collect_param_definitions(&f.args, protected, definitions);
                 collect_definitions_inner(&f.body, protected, definitions, false);
             }
             ast::Stmt::ClassDef(c) => {
@@ -493,6 +529,7 @@ fn collect_target_definitions(
 }
 
 /// Collect function parameter names as definitions.
+#[allow(dead_code)]
 fn collect_param_definitions(
     args: &ast::Arguments,
     protected: &HashSet<String>,
@@ -551,8 +588,8 @@ fn collect_expr_definitions(
                 collect_target_definitions(&comp.target, protected, definitions);
             }
         }
-        ast::Expr::Lambda(l) => {
-            collect_param_definitions(&l.args, protected, definitions);
+        ast::Expr::Lambda(_l) => {
+            // Lambda parameters not renamed (same keyword-arg compatibility reason as functions)
         }
         ast::Expr::Call(c) => {
             collect_expr_definitions(&c.func, protected, definitions);
@@ -789,31 +826,45 @@ fn collect_name_positions_inner(
                 }
             }
             ast::Stmt::ImportFrom(import) => {
-                // For local imports: rename imported names that are in the map
+                // For local imports: rename both the imported name and its alias.
+                //
+                // Given `from mod import X as Y`:
+                //   - X is what Python looks up in `mod` — rename if X is in the map
+                //     (because the definition in `mod` was also renamed)
+                //   - Y is the local binding name — rename if Y is in the map
+                //
+                // Re-export pattern `from mod import foo as foo` requires both X and Y
+                // to be renamed.
                 for alias in &import.names {
-                    let name_to_check = alias
-                        .asname
-                        .as_ref()
-                        .map(|a| a.as_str())
-                        .unwrap_or_else(|| alias.name.as_str());
+                    let range = alias.range;
 
-                    if let Some(replacement) = rename_map.get(name_to_check) {
-                        let range = alias.range;
-                        let end = range.end().to_usize();
-                        positions.push((
-                            end - name_to_check.len(),
-                            end,
-                            replacement.clone(),
-                        ));
-                        // If there's no alias and the name itself is renamed,
-                        // also need to rename the original name part
-                        if alias.asname.is_none() {
+                    if let Some(ref asname) = alias.asname {
+                        // Rename asname (Y) if it's in the map
+                        if let Some(replacement) = rename_map.get(asname.as_str()) {
+                            let end = range.end().to_usize();
+                            positions.push((
+                                end - asname.as_str().len(),
+                                end,
+                                replacement.clone(),
+                            ));
+                        }
+                        // Also rename the import name (X) if it's in the map —
+                        // the definition in the source module was renamed too.
+                        if let Some(replacement) = rename_map.get(alias.name.as_str()) {
                             let start = range.start().to_usize();
-                            let name_len = alias.name.as_str().len();
-                            // The name starts at the alias range start
-                            positions.push((start, start + name_len, replacement.clone()));
-                            // Remove the duplicate we just added above
-                            positions.pop();
+                            positions.push((
+                                start,
+                                start + alias.name.as_str().len(),
+                                replacement.clone(),
+                            ));
+                        }
+                    } else {
+                        // No alias: `from mod import X` — X is both what's imported
+                        // from the module and the local binding name.
+                        let name = alias.name.as_str();
+                        if let Some(replacement) = rename_map.get(name) {
+                            let start = range.start().to_usize();
+                            positions.push((start, start + name.len(), replacement.clone()));
                         }
                     }
                 }
@@ -1399,5 +1450,51 @@ mod tests {
         let info_renamed = rename_map.get("info").unwrap();
         assert!(result.contains(&format!("{info_renamed} = 42")),
             "local var `info` should be renamed, got: {result}");
+    }
+
+    #[test]
+    fn test_fstring_variable_renamed_correctly() {
+        let seed = ProjectSeed::generate();
+        // Variables inside f-string expressions must be renamed without corrupting
+        // the f-string delimiters `{` and `}`. rustpython 0.4.0 reports Name ranges
+        // inside f-strings with an off-by-1 (includes `{` in start); the position
+        // validator in apply_rename_map must detect and correct this.
+        let source = r#"DATA_DIR = "/data/kalshi"
+def run():
+    result = conn.sql(f"""
+        SELECT * FROM '{DATA_DIR}/trades_*.parquet'
+    """)
+    return result
+run()
+"#;
+        let result = rename_identifiers(source, &seed);
+        // DATA_DIR should be renamed
+        assert!(!result.contains("DATA_DIR"), "DATA_DIR should be renamed, got:\n{result}");
+        // The f-string must still be syntactically valid Python
+        // (no corrupted `}` or missing `{`)
+        assert!(result.contains("f\"\"\""), "f-string prefix must be preserved, got:\n{result}");
+        // The closing brace of the f-string expression must still be present
+        assert!(result.contains("}/trades_*.parquet'"), "closing brace of f-string expr must be intact, got:\n{result}");
+    }
+
+    #[test]
+    fn test_reexport_import_both_parts_renamed() {
+        let seed = ProjectSeed::generate();
+        // `from .strings import snake_to_title as snake_to_title` is the Python
+        // re-export pattern. Both the imported name (X) and the alias (Y) must be
+        // renamed to the same obfuscated name so the import resolves correctly.
+        let strings_py = "def snake_to_title(s: str) -> str:\n    return s\n";
+        let init_py = "from .strings import snake_to_title as snake_to_title\n";
+
+        let sources = vec![("strings.py", strings_py), ("__init__.py", init_py)];
+        let (rename_map, module_scope) = build_global_rename_map(&sources, &seed);
+        let result_init = apply_rename_map(init_py, &rename_map, &module_scope);
+
+        let new_name = rename_map.get("snake_to_title").expect("snake_to_title must be in map");
+        // Neither the old name nor any broken syntax should appear
+        assert!(!result_init.contains("snake_to_title"), "original name should be gone, got:\n{result_init}");
+        // The import should use the renamed identifier for BOTH sides
+        assert!(result_init.contains(&format!("import {new_name} as {new_name}")),
+            "both import name and alias must be renamed, got:\n{result_init}");
     }
 }

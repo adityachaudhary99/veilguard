@@ -34,6 +34,37 @@ pub fn decrypt_aes256_ctr(
     encrypt_aes256_ctr(seed, purpose, ciphertext)
 }
 
+/// Encrypt data using the same protocol as the native runtime's `decrypt_bytecode_data`.
+///
+/// Key derivation: `HMAC-SHA256(seed_hash, "{context}_key")`
+/// IV: random 16 bytes, prepended to the ciphertext
+/// Output: `[16-byte IV || ciphertext]`
+///
+/// This must match `loader.rs::decrypt_bytecode_data` in veilguard-runtime exactly.
+pub fn encrypt_for_runtime(seed_hash: &[u8; 32], context: &str, plaintext: &[u8]) -> Vec<u8> {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+
+    // Derive key: HMAC(seed_hash, "{context}_key") — matches runtime's derive_key
+    let mut mac = HmacSha256::new_from_slice(seed_hash)
+        .expect("HMAC can take key of any size");
+    mac.update(format!("{context}_key").as_bytes());
+    let key: [u8; 32] = mac.finalize().into_bytes().into();
+
+    // Random 16-byte IV
+    let iv = random_bytes(16);
+
+    let mut buf = plaintext.to_vec();
+    let mut cipher = Aes256Ctr::new(&key.into(), iv.as_slice().into());
+    cipher.apply_keystream(&mut buf);
+
+    // Prepend IV to ciphertext — matches runtime's expectation
+    let mut output = iv;
+    output.extend_from_slice(&buf);
+    output
+}
+
 /// XOR-based string obfuscation with a key derived from the seed.
 /// Lighter than AES, used for individual string constants where
 /// AES setup overhead per-string would be excessive.

@@ -43,7 +43,8 @@ pub fn obfuscate_file(
     }
 
     if config.obfuscation.wrap_mode {
-        result = wrap::wrap_functions(&result, seed);
+        let seed_hash: [u8; 32] = seed.derive_key("runtime_auth");
+        result = wrap::wrap_functions(&result, seed, &seed_hash);
     }
 
     if let Some(parent) = output_path.parent() {
@@ -84,7 +85,8 @@ pub fn obfuscate_dir(
 
     // Derive runtime keys from seed
     let pubkey_hex = derive_pubkey_hex(seed);
-    let seed_hash_hex = hex::encode(seed.derive_key("runtime_auth"));
+    let seed_hash: [u8; 32] = seed.derive_key("runtime_auth");
+    let seed_hash_hex = hex::encode(seed_hash);
 
     // Pre-pass: Apply CFF before renaming so injected names get into the rename map
     if config.obfuscation.flatten_control_flow {
@@ -126,7 +128,7 @@ pub fn obfuscate_dir(
         }
 
         if config.obfuscation.wrap_mode {
-            result = wrap::wrap_functions(&result, seed);
+            result = wrap::wrap_functions(&result, seed, &seed_hash);
         }
 
         // Inject runtime init into the entry point file
@@ -168,7 +170,8 @@ fn derive_pubkey_hex(seed: &ProjectSeed) -> String {
     hex::encode(verifying_key.to_bytes())
 }
 
-/// Inject the runtime initialization code at the top of the entry point.
+/// Inject the runtime initialization code into the entry point, placed AFTER any
+/// `from __future__` imports so Python's placement requirement is satisfied.
 fn inject_runtime_init(source: &str, pubkey_hex: &str, seed_hash_hex: &str) -> String {
     let init_block = format!(
         r#"# VeilGuard runtime initialization
@@ -191,7 +194,54 @@ except Exception:
     pass  # Runtime not bundled or init failed - basic obfuscation mode
 "#
     );
-    format!("{init_block}\n{source}")
+
+    // Insert AFTER any `from __future__` imports so Python's placement rule is satisfied.
+    // The source at this point may already contain a decoder stub injected by encrypt_strings,
+    // which itself was placed after __future__ imports — so we must scan for __future__ again.
+    let insert_at = find_post_future_imports_for_runtime(source);
+    format!("{}{}\n{}", &source[..insert_at], init_block, &source[insert_at..])
+}
+
+/// Find the byte offset after any leading `from __future__` imports in already-processed source.
+/// Skips: blank lines, `#` comments, and `from __future__ import ...` lines.
+/// Does NOT skip the decoder stub function (def ...) — the runtime init goes before it.
+fn find_post_future_imports_for_runtime(source: &str) -> usize {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0;
+
+    let skip_blank = |mut p: usize| -> usize {
+        while p < len && (bytes[p] == b' ' || bytes[p] == b'\t' || bytes[p] == b'\r' || bytes[p] == b'\n') {
+            p += 1;
+        }
+        p
+    };
+
+    let skip_line = |mut p: usize| -> usize {
+        while p < len && bytes[p] != b'\n' {
+            p += 1;
+        }
+        if p < len { p += 1; }
+        p
+    };
+
+    pos = skip_blank(pos);
+
+    // Skip `from __future__ import ...` lines and interleaved comments
+    loop {
+        pos = skip_blank(pos);
+        if pos >= len { break; }
+        let rest = &source[pos..];
+        if rest.starts_with("from __future__ import") {
+            pos = skip_line(pos);
+        } else if bytes[pos] == b'#' {
+            pos = skip_line(pos);
+        } else {
+            break;
+        }
+    }
+
+    pos
 }
 
 /// Write the Python import hook for encrypted .vgc bytecode files.
@@ -310,9 +360,13 @@ fn collect_py_files(dir: &Path, recursive: bool, skip_dir: Option<&Path>) -> any
         let path = entry.path();
 
         if path.is_dir() {
-            // Skip output directory and hidden directories (e.g. .veilguard, __pycache__)
+            // Skip output directory, hidden directories, __pycache__, and dist dirs
             let dir_name = path.file_name().unwrap_or_default().to_str().unwrap_or("");
-            if dir_name.starts_with('.') || dir_name == "__pycache__" {
+            if dir_name.starts_with('.')
+                || dir_name == "__pycache__"
+                || dir_name == "dist"
+                || dir_name.starts_with("dist_")
+            {
                 continue;
             }
             if let Some(ref skip) = skip_canonical {

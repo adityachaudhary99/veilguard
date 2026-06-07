@@ -18,7 +18,8 @@ use veilguard_core::ProjectSeed;
 use veilguard_core::crypto;
 
 /// Apply wrap mode to all top-level and class-level functions in source.
-pub fn wrap_functions(source: &str, seed: &ProjectSeed) -> String {
+/// `seed_hash` is the runtime auth key: `seed.derive_key("runtime_auth")`
+pub fn wrap_functions(source: &str, seed: &ProjectSeed, seed_hash: &[u8; 32]) -> String {
     let stmts = match ast::Suite::parse(source, "<wrap>") {
         Ok(stmts) => stmts,
         Err(_) => return source.to_string(),
@@ -27,7 +28,7 @@ pub fn wrap_functions(source: &str, seed: &ProjectSeed) -> String {
     let mut replacements: Vec<(usize, usize, String)> = Vec::new();
 
     for stmt in &stmts {
-        collect_wrap_replacements(stmt, source, seed, &mut replacements);
+        collect_wrap_replacements(stmt, source, seed, seed_hash, &mut replacements);
     }
 
     if replacements.is_empty() {
@@ -51,6 +52,7 @@ fn collect_wrap_replacements(
     stmt: &ast::Stmt,
     source: &str,
     seed: &ProjectSeed,
+    seed_hash: &[u8; 32],
     replacements: &mut Vec<(usize, usize, String)>,
 ) {
     match stmt {
@@ -59,54 +61,66 @@ fn collect_wrap_replacements(
             let name = f.name.as_str();
             if !should_wrap(name) {
                 for s in &f.body {
-                    collect_wrap_replacements(s, source, seed, replacements);
+                    collect_wrap_replacements(s, source, seed, seed_hash, replacements);
                 }
                 return;
             }
             // Don't wrap trivial functions (single statement or very short)
-            if f.body.len() >= 2 || has_substantial_body(&f.body) {
-                if let Some(replacement) = generate_wrap_stub(name, &f.body, source, seed, false) {
+            let wrapped = if f.body.len() >= 2 || has_substantial_body(&f.body) {
+                // Extract parameter string from source for the inner function
+                let params_str = extract_params_from_source(source, f.range);
+                let call_args = build_call_args(&f.args);
+                if let Some(replacement) = generate_wrap_stub(name, &f.body, source, seed_hash, &params_str, &call_args, false) {
                     let body_start = body_line_start(&f.body, source);
                     let body_end = body_byte_end(&f.body);
                     if let (Some(start), Some(end)) = (body_start, body_end) {
                         replacements.push((start, end, replacement));
-                    }
+                        true
+                    } else { false }
+                } else { false }
+            } else { false };
+            // If the outer function was wrapped, its nested functions are inside the encrypted
+            // blob — do NOT also recurse (overlapping replacements corrupt the output).
+            if !wrapped {
+                for s in &f.body {
+                    collect_wrap_replacements(s, source, seed, seed_hash, replacements);
                 }
-            }
-            // Also wrap nested functions
-            for s in &f.body {
-                collect_wrap_replacements(s, source, seed, replacements);
             }
         }
         ast::Stmt::AsyncFunctionDef(f) => {
             let name = f.name.as_str();
             if !should_wrap(name) {
                 for s in &f.body {
-                    collect_wrap_replacements(s, source, seed, replacements);
+                    collect_wrap_replacements(s, source, seed, seed_hash, replacements);
                 }
                 return;
             }
-            if f.body.len() >= 2 || has_substantial_body(&f.body) {
-                if let Some(replacement) = generate_wrap_stub(name, &f.body, source, seed, true) {
+            let wrapped = if f.body.len() >= 2 || has_substantial_body(&f.body) {
+                let params_str = extract_params_from_source(source, f.range);
+                let call_args = build_call_args(&f.args);
+                if let Some(replacement) = generate_wrap_stub(name, &f.body, source, seed_hash, &params_str, &call_args, true) {
                     let body_start = body_line_start(&f.body, source);
                     let body_end = body_byte_end(&f.body);
                     if let (Some(start), Some(end)) = (body_start, body_end) {
                         replacements.push((start, end, replacement));
-                    }
+                        true
+                    } else { false }
+                } else { false }
+            } else { false };
+            if !wrapped {
+                for s in &f.body {
+                    collect_wrap_replacements(s, source, seed, seed_hash, replacements);
                 }
-            }
-            for s in &f.body {
-                collect_wrap_replacements(s, source, seed, replacements);
             }
         }
         ast::Stmt::ClassDef(c) => {
             for s in &c.body {
-                collect_wrap_replacements(s, source, seed, replacements);
+                collect_wrap_replacements(s, source, seed, seed_hash, replacements);
             }
         }
         ast::Stmt::If(s) => {
-            for sub in &s.body { collect_wrap_replacements(sub, source, seed, replacements); }
-            for sub in &s.orelse { collect_wrap_replacements(sub, source, seed, replacements); }
+            for sub in &s.body { collect_wrap_replacements(sub, source, seed, seed_hash, replacements); }
+            for sub in &s.orelse { collect_wrap_replacements(sub, source, seed, seed_hash, replacements); }
         }
         _ => {}
     }
@@ -227,43 +241,144 @@ fn stmt_byte_end(s: &ast::Stmt) -> usize {
     range(s).end().to_usize()
 }
 
+/// Extract the parameter string (everything between the parens) from the function def line.
+fn extract_params_from_source(source: &str, range: rustpython_parser::text_size::TextRange) -> String {
+    let start = range.start().to_usize();
+    let end = range.end().to_usize();
+    let func_text = &source[start..end];
+    // Find the first '(' and matching ')'
+    if let Some(open) = func_text.find('(') {
+        let after_open = &func_text[open + 1..];
+        // Find matching close paren (handle nested parens for default values)
+        let mut depth = 1;
+        let mut close_pos = 0;
+        for (i, ch) in after_open.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close_pos = i;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Normalize multi-line params to a single line (collapse whitespace)
+        let raw = after_open[..close_pos].to_string();
+        raw.split_whitespace().collect::<Vec<_>>().join(" ")
+    } else {
+        String::new()
+    }
+}
+
+/// Build the call argument list from the AST args (just names, no defaults).
+fn build_call_args(args: &ast::Arguments) -> String {
+    let mut parts: Vec<String> = Vec::new();
+
+    // Positional-only args
+    for arg in &args.posonlyargs {
+        parts.push(arg.def.arg.to_string());
+    }
+
+    // Regular args
+    for arg in &args.args {
+        parts.push(arg.def.arg.to_string());
+    }
+
+    // *args
+    if let Some(vararg) = &args.vararg {
+        parts.push(format!("*{}", vararg.arg));
+    }
+
+    // Keyword-only args
+    for arg in &args.kwonlyargs {
+        parts.push(arg.def.arg.to_string());
+    }
+
+    // **kwargs
+    if let Some(kwarg) = &args.kwarg {
+        parts.push(format!("**{}", kwarg.arg));
+    }
+
+    parts.join(", ")
+}
+
 /// Generate the self-decrypting stub that replaces a function body.
+/// Uses `encrypt_for_runtime` which matches the runtime's `decrypt_bytecode_data` exactly.
+///
+/// The stub creates a temporary inner function `_vg_f` with the same parameters,
+/// exec-defines it with the decrypted body, and tail-calls it. This correctly
+/// handles `return` statements (unlike bare `exec` which treats them as module-level).
 fn generate_wrap_stub(
     func_name: &str,
     body: &[ast::Stmt],
     source: &str,
-    seed: &ProjectSeed,
+    seed_hash: &[u8; 32],
+    params_str: &str,
+    call_args: &str,
     _is_async: bool,
 ) -> Option<String> {
     if body.is_empty() { return None; }
 
-    // Extract the original body source text
+    // Extract the original body source text, including first line's whitespace
     let first_byte = stmt_byte_start(&body[0]);
     let last_byte = stmt_byte_end(&body[body.len() - 1]);
-    let body_source = &source[first_byte..last_byte];
 
-    // Detect indentation
+    // Find the start of the line containing the first statement
     let before = &source[..first_byte];
     let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+
+    // The indent string (for the stub code we'll generate)
     let indent: String = source[line_start..first_byte]
         .chars()
         .take_while(|c| c.is_whitespace())
         .collect();
 
-    // Encrypt the body source with AES-256-CTR
+    // Include leading whitespace so all lines have consistent indentation
+    let body_source = &source[line_start..last_byte];
+
+    // Dedent the body: find common leading whitespace and strip it
+    // Also normalize \r\n → \n for cross-platform consistency
+    let normalized = body_source.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let min_indent = lines.iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.len() - l.trim_start().len())
+        .min()
+        .unwrap_or(0);
+    let dedented: String = lines.iter()
+        .map(|l| {
+            if l.trim().is_empty() { "" }
+            else if l.len() >= min_indent { &l[min_indent..] }
+            else { l }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    // Encrypt the dedented body with AES-256-CTR using the runtime protocol
     let context = format!("wrap:{func_name}");
-    let encrypted = crypto::encrypt_aes256_ctr(seed, &context, body_source.as_bytes());
+    let encrypted = crypto::encrypt_for_runtime(seed_hash, &context, dedented.as_bytes());
     let encrypted_hex = hex::encode(&encrypted);
 
-    // Generate the stub — the encrypted data is stored above the function,
-    // but since we're replacing the body, we put it inside as a local variable
+    // Generate the stub:
+    // 1. Decrypt the body source bytes
+    // 2. Build a full function def string: "def _vg_f(params):\n    <body>"
+    // 3. exec() it to define _vg_f in a namespace with globals
+    // 4. Tail-call _vg_f with the same arguments → return works correctly
     let stub = format!(
         r#"{indent}_vg_eb = bytes.fromhex('{encrypted_hex}')
 {indent}try:
 {indent}    import _veilguard as _vg
-{indent}    _vg_src = _vg.decrypt_bytecode(_vg_eb, '{context}')
-{indent}    exec(compile(_vg_src, '<vg>', 'exec'))
-{indent}except (ImportError, Exception):
+{indent}    _vg_body = _vg.decrypt_bytecode(_vg_eb, '{context}').decode()
+{indent}    _vg_lines = _vg_body.split('\n')
+{indent}    _vg_code = 'def _vg_f({call_args}):\n' + '\n'.join('    ' + _l for _l in _vg_lines)
+{indent}    _vg_ns = {{}}
+{indent}    _vg_ns.update(globals())
+{indent}    exec(compile(_vg_code, '<vg>', 'exec'), _vg_ns)
+{indent}    return _vg_ns['_vg_f']({call_args})
+{indent}except ImportError:
 {indent}    raise RuntimeError('VeilGuard runtime required')"#
     );
 
@@ -278,6 +393,10 @@ mod tests {
         ProjectSeed::generate()
     }
 
+    fn make_seed_hash(seed: &ProjectSeed) -> [u8; 32] {
+        seed.derive_key("runtime_auth")
+    }
+
     #[test]
     fn test_function_wrapped() {
         let source = r#"def compute(x, y):
@@ -286,7 +405,8 @@ mod tests {
     return a + b
 "#;
         let seed = make_seed();
-        let result = wrap_functions(source, &seed);
+        let seed_hash = make_seed_hash(&seed);
+        let result = wrap_functions(source, &seed, &seed_hash);
         assert!(result.contains("_vg_eb = bytes.fromhex("), "should have encrypted blob");
         assert!(result.contains("_veilguard"), "should reference runtime");
         assert!(result.contains("decrypt_bytecode"), "should call decrypt");
@@ -300,7 +420,8 @@ mod tests {
     pass
 "#;
         let seed = make_seed();
-        let result = wrap_functions(source, &seed);
+        let seed_hash = make_seed_hash(&seed);
+        let result = wrap_functions(source, &seed, &seed_hash);
         // Single `pass` should not be wrapped
         assert!(!result.contains("_vg_eb"), "trivial function should not be wrapped");
         assert!(result.contains("pass"));
@@ -315,19 +436,24 @@ mod tests {
         return a + b
 "#;
         let seed = make_seed();
-        let result = wrap_functions(source, &seed);
+        let seed_hash = make_seed_hash(&seed);
+        let result = wrap_functions(source, &seed, &seed_hash);
         assert!(result.contains("_vg_eb = bytes.fromhex("));
     }
 
     #[test]
     fn test_deterministic() {
+        // Note: with random IVs, wrap output is NOT deterministic per-run.
+        // However, the structure should be consistent.
         let source = r#"def f(x):
     a = x + 1
     return a
 "#;
         let seed = make_seed();
-        let r1 = wrap_functions(source, &seed);
-        let r2 = wrap_functions(source, &seed);
-        assert_eq!(r1, r2);
+        let seed_hash = make_seed_hash(&seed);
+        let r1 = wrap_functions(source, &seed, &seed_hash);
+        // Just verify it has the expected structure
+        assert!(r1.contains("_vg_eb = bytes.fromhex("));
+        assert!(r1.contains("decrypt_bytecode"));
     }
 }

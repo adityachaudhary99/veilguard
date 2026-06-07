@@ -26,13 +26,22 @@ pub fn encrypt_strings(source: &str, seed: &ProjectSeed) -> String {
         format!("_vgd_{}", hex::encode(&name_key[..4]))
     };
 
-    let mut result = String::new();
-    let mut chars = source.chars().peekable();
-    let mut string_index: u32 = 0;
+    // Find the insertion point for the decoder stub.
+    // Python requires `from __future__ import` to appear before any executable code,
+    // so the stub must come after all __future__ imports (and any leading comments /
+    // blank lines / module docstrings that may precede them).
+    let stub_insert_byte = find_post_future_imports(source);
 
-    // Inject the decoder function at the top
+    let mut result = String::new();
+    // Emit everything that must precede the decoder (docstrings, __future__ imports)
+    result.push_str(&source[..stub_insert_byte]);
+    // Inject the decoder function
     result.push_str(&generate_decoder_stub(&decoder_name, &seed_hash));
     result.push('\n');
+
+    // Process the remainder of the source for string encryption
+    let mut chars = source[stub_insert_byte..].chars().peekable();
+    let mut string_index: u32 = 0;
 
     while let Some(&ch) = chars.peek() {
         match ch {
@@ -77,6 +86,91 @@ pub fn encrypt_strings(source: &str, seed: &ProjectSeed) -> String {
     }
 
     result
+}
+
+/// Find the byte offset at which the decoder stub should be inserted.
+///
+/// The stub must be placed AFTER any leading:
+///   - blank lines
+///   - `#` comments (including `# -*- coding: ... -*-` declarations)
+///   - module-level docstrings (triple-quoted string on the first non-comment line)
+///   - `from __future__ import ...` statements
+///
+/// Everything before this offset is emitted verbatim first so that Python's
+/// requirement "`from __future__` imports must occur at the beginning of the
+/// file" is satisfied.
+fn find_post_future_imports(source: &str) -> usize {
+    let mut pos = 0;
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+
+    // Helper: consume whitespace/blank lines
+    let skip_blank = |mut p: usize| -> usize {
+        while p < len && (bytes[p] == b' ' || bytes[p] == b'\t' || bytes[p] == b'\r' || bytes[p] == b'\n') {
+            p += 1;
+        }
+        p
+    };
+
+    // Helper: consume a full line (up to and including \n)
+    let skip_line = |mut p: usize| -> usize {
+        while p < len && bytes[p] != b'\n' {
+            p += 1;
+        }
+        if p < len { p += 1; } // consume the \n
+        p
+    };
+
+    pos = skip_blank(pos);
+
+    // Skip module docstring if present (triple-quoted string at the start)
+    let check_triple = |p: usize, q: u8| -> bool {
+        p + 2 < len && bytes[p] == q && bytes[p + 1] == q && bytes[p + 2] == q
+    };
+    if pos < len && (bytes[pos] == b'"' || bytes[pos] == b'\'') {
+        let q = bytes[pos];
+        if check_triple(pos, q) {
+            // Triple-quoted docstring
+            let mut p = pos + 3;
+            while p + 2 < len {
+                if bytes[p] == q && bytes[p + 1] == q && bytes[p + 2] == q {
+                    p += 3;
+                    break;
+                }
+                p += 1;
+            }
+            pos = p;
+            pos = skip_blank(pos);
+        }
+    }
+
+    // Skip comments
+    loop {
+        pos = skip_blank(pos);
+        if pos >= len { break; }
+        if bytes[pos] == b'#' {
+            pos = skip_line(pos);
+        } else {
+            break;
+        }
+    }
+
+    // Skip `from __future__ import ...` lines
+    loop {
+        pos = skip_blank(pos);
+        if pos >= len { break; }
+        let rest = &source[pos..];
+        if rest.starts_with("from __future__ import") || rest.starts_with("from __future__ import") {
+            pos = skip_line(pos);
+        } else if bytes[pos] == b'#' {
+            // Allow interleaved comments between __future__ imports
+            pos = skip_line(pos);
+        } else {
+            break;
+        }
+    }
+
+    pos
 }
 
 /// Pass through a string literal (f-string, b-string, r-string) without encrypting.
@@ -328,5 +422,34 @@ y = "world""#;
         let r1 = encrypt_strings(source, &seed);
         let r2 = encrypt_strings(source, &seed);
         assert_eq!(r1, r2, "should be deterministic for same seed");
+    }
+
+    #[test]
+    fn test_future_imports_come_before_decoder() {
+        let seed = ProjectSeed::generate();
+        // `from __future__ import annotations` must remain the first non-comment line.
+        // The decoder stub must be injected AFTER it, not before.
+        let source = "from __future__ import annotations\n\nx = \"hello\"\n";
+        let result = encrypt_strings(source, &seed);
+
+        // Find positions of __future__ and _vgd_ in the result
+        let future_pos = result.find("from __future__").expect("__future__ must be present");
+        let stub_pos = result.find("def _vgd_").expect("decoder stub must be present");
+        assert!(
+            future_pos < stub_pos,
+            "from __future__ import must come before decoder stub; got:\n{result}"
+        );
+    }
+
+    #[test]
+    fn test_multiple_future_imports_before_decoder() {
+        let seed = ProjectSeed::generate();
+        let source = "from __future__ import annotations\nfrom __future__ import division\n\nx = \"test\"\n";
+        let result = encrypt_strings(source, &seed);
+        let future_lines: Vec<_> = result.match_indices("from __future__").collect();
+        let stub_pos = result.find("def _vgd_").expect("decoder stub must be present");
+        for (pos, _) in future_lines {
+            assert!(pos < stub_pos, "all __future__ imports must precede the stub");
+        }
     }
 }
