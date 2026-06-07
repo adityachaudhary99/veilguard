@@ -41,3 +41,6 @@ test_scenarios/
 
 # Agent workspace
 .agent/
+
+# Resolved planning artifacts (kept local)
+*.resolved

@@ -4,6 +4,11 @@
     <strong>Universal code obfuscation tool — free, open-source, no limits.</strong>
   </p>
   <p align="center">
+    <img src="https://img.shields.io/badge/status-paused-yellow" alt="status: paused">
+    <img src="https://img.shields.io/badge/license-MIT-blue" alt="license: MIT">
+    <img src="https://img.shields.io/badge/rust-2024_edition-orange" alt="rust 2024 edition">
+  </p>
+  <p align="center">
     <a href="#features">Features</a> &bull;
     <a href="#quick-start">Quick Start</a> &bull;
     <a href="#how-it-works">How It Works</a> &bull;
@@ -14,6 +19,8 @@
 </p>
 
 ---
+
+> **⏸️ Status: Paused.** Phase 1 (the Python MVP) is complete — it compiles and passes its 66-test suite. The project is **not actively maintained** at the moment and Phase 2+ (multi-language IR) is on hold. Forks, issues, and PRs are still welcome.
 
 VeilGuard is a **high-performance code obfuscation tool** built in Rust. It protects your Python source code through AST-based identifier renaming, per-string nonce encryption, control-flow flattening, JIT function encryption, and output integrity verification — all parameterized by a **secret seed** that makes every user's output unique, even though the tool is fully open-source.
 
@@ -61,7 +68,7 @@ VeilGuard is a **high-performance code obfuscation tool** built in Rust. It prot
 ### Install from Source
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/veilguard.git
+git clone https://github.com/adityachaudhary99/veilguard.git
 cd veilguard
 
 # Full build (requires Python for the native runtime):
